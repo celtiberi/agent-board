@@ -21,7 +21,7 @@ class Database:
         self._write_conn: sqlite3.Connection | None = None
         self._write_depth = 0
         self._local = threading.local()
-        self._read_conns: list[sqlite3.Connection] = []
+        self._read_conns: dict[int, tuple[threading.Thread, sqlite3.Connection]] = {}
         self._read_conns_lock = threading.Lock()
 
     def _configure_conn(self, conn: sqlite3.Connection, *, read_only: bool = False) -> sqlite3.Connection:
@@ -45,10 +45,24 @@ class Database:
             self._write_conn = self._configure_conn(conn, read_only=False)
         return self._write_conn
 
+    def _reap_dead_read_conns_locked(self) -> int:
+        """Close and drop read connections belonging to worker threads that have exited."""
+        dead_ids = [tid for tid, (thr, _conn) in self._read_conns.items() if not thr.is_alive()]
+        for tid in dead_ids:
+            _thr, old_conn = self._read_conns.pop(tid)
+            try:
+                old_conn.close()
+            except sqlite3.Error:
+                pass
+        return len(dead_ids)
+
     def read_conn(self) -> sqlite3.Connection:
         """Return a thread-local read-only SQLite connection in autocommit mode."""
         conn: sqlite3.Connection | None = getattr(self._local, "read_conn", None)
         if conn is None:
+            # Reap connections from exited worker threads before opening a new FD.
+            with self._read_conns_lock:
+                self._reap_dead_read_conns_locked()
             # Ensure DB file and WAL exist before opening read_only connection
             if not self.db_path.exists():
                 with self._write_lock:
@@ -60,8 +74,15 @@ class Database:
             )
             self._configure_conn(conn, read_only=True)
             self._local.read_conn = conn
+            cur_thread = threading.current_thread()
             with self._read_conns_lock:
-                self._read_conns.append(conn)
+                prev = self._read_conns.pop(cur_thread.ident or id(cur_thread), None)
+                if prev is not None:
+                    try:
+                        prev[1].close()
+                    except sqlite3.Error:
+                        pass
+                self._read_conns[cur_thread.ident or id(cur_thread)] = (cur_thread, conn)
         return conn
 
     @contextmanager
@@ -154,7 +175,7 @@ class Database:
     def close(self) -> None:
         """Close writer and all thread-local reader connections."""
         with self._read_conns_lock:
-            for conn in self._read_conns:
+            for _thr, conn in self._read_conns.values():
                 try:
                     conn.close()
                 except sqlite3.Error:

@@ -2,6 +2,12 @@
 
 All notable changes to `agent-board` will be documented in this file.
 
+## [0.7.6] - 2026-12-01
+
+### Fixed
+- **SQLite `read_conn()` File-Descriptor Leak (`src/agent_board/store/db.py`):**
+  - Track thread-local SQLite read connections alongside their owning `threading.Thread` and automatically close/reap connections from exited worker threads (e.g. `anyio` thread-pool recycling) so long-running servers cannot accumulate leaked `board.db` / `board.db-wal` file descriptors and hit `EMFILE` (`sqlite3.OperationalError: unable to open database file`).
+
 ## [0.7.5] - 2026-11-25
 
 ### Fixed

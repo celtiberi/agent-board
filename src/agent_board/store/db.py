@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 from agent_board.ids import utc_now_iso
+
+logger = logging.getLogger(__name__)
 
 
 class Database:
@@ -20,6 +23,7 @@ class Database:
         self._write_lock = threading.RLock()
         self._write_conn: sqlite3.Connection | None = None
         self._write_depth = 0
+        self._post_commit_hooks: list[Callable[[], None]] = []
         self._local = threading.local()
         self._read_conns: dict[int, tuple[threading.Thread, sqlite3.Connection]] = {}
         self._read_conns_lock = threading.Lock()
@@ -101,21 +105,36 @@ class Database:
             if is_outer and conn.in_transaction:
                 conn.execute("ROLLBACK;")
 
+    def after_commit(self, fn: Callable[[], None]) -> None:
+        """Schedule a callback to run strictly after the active write_tx() commits."""
+        run_now = False
+        with self._write_lock:
+            if self._write_depth > 0:
+                self._post_commit_hooks.append(fn)
+            else:
+                run_now = True
+        if run_now:
+            fn()
+
     @contextmanager
     def write_tx(self) -> Iterator[sqlite3.Connection]:
         """Acquire the writer lock and execute inside a BEGIN IMMEDIATE transaction."""
+        hooks_to_run: list[Callable[[], None]] = []
         with self._write_lock:
             conn = self._get_write_conn()
             is_outer = self._write_depth == 0
             if is_outer:
+                self._post_commit_hooks.clear()
                 conn.execute("BEGIN IMMEDIATE;")
             else:
                 conn.execute(f"SAVEPOINT sp_{self._write_depth};")
+            hook_mark = len(self._post_commit_hooks)
             self._write_depth += 1
             try:
                 yield conn
             except BaseException:
                 self._write_depth -= 1
+                del self._post_commit_hooks[hook_mark:]
                 if is_outer:
                     if conn.in_transaction:
                         conn.execute("ROLLBACK;")
@@ -127,14 +146,31 @@ class Database:
                 try:
                     if is_outer:
                         conn.execute("COMMIT;")
+                        hooks_to_run = list(self._post_commit_hooks)
+                        self._post_commit_hooks.clear()
                     else:
                         conn.execute(f"RELEASE SAVEPOINT sp_{self._write_depth - 1};")
                 except BaseException:
-                    if is_outer and conn.in_transaction:
-                        conn.execute("ROLLBACK;")
+                    if is_outer:
+                        self._post_commit_hooks.clear()
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK;")
+                    else:
+                        del self._post_commit_hooks[hook_mark:]
+                        sp_name = f"sp_{self._write_depth - 1}"
+                        try:
+                            conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name};")
+                            conn.execute(f"RELEASE SAVEPOINT {sp_name};")
+                        except sqlite3.Error:
+                            pass
                     raise
                 finally:
                     self._write_depth -= 1
+        for hook in hooks_to_run:
+            try:
+                hook()
+            except Exception:
+                logger.exception("Post-commit hook failed")
 
     def apply_migrations(self, migrations_dir: Path) -> list[str]:
         """Apply any unapplied .sql files in migrations_dir in lexical order."""

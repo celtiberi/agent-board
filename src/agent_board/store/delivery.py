@@ -662,10 +662,13 @@ def get_nudge_unread_details(
             seen_types.append(row["type"])
         is_to = bool(row["is_to"])
         is_silent = bool(row["silent"])
+        is_unaddressed = not bool(row["has_any_to"])
+        is_urgent_row = str(row["priority"]) == "urgent"
         matches = (not is_silent) and (
             is_to
+            or (is_unaddressed and is_urgent_row)
             or (
-                not bool(row["has_any_to"])
+                is_unaddressed
                 and not mentions_only
                 and (not allowed_types or row["type"] in allowed_types)
             )

@@ -14,6 +14,8 @@ from agent_board.ids import dt_to_iso, iso_to_dt, utc_now
 from agent_board.services.auth import require_server_owner
 from agent_board.services.context import AppServices, AuthContext
 from agent_board.services.delivery import format_dnd_status
+from agent_board.services.event_bus import EventBus
+from agent_board.store import approvals as approvals_store
 from agent_board.store import delivery as delivery_store
 from agent_board.store import messages as messages_store
 from agent_board.store import telemetry as telemetry_store
@@ -122,6 +124,7 @@ def _load_agent_matrix(
     board_slug: str | None,
     agent_handle: str | None,
     telemetry: dict[str, Any] | None = None,
+    event_bus: EventBus | None = None,
 ) -> list[dict[str, Any]]:
     clauses = ["b.archived_at IS NULL", "p.kind != 'system'", "p.disabled_at IS NULL"]
     params: list[object] = []
@@ -216,12 +219,26 @@ def _load_agent_matrix(
         debounce_s = min((int(s["debounce_s"]) for s in timing_pool), default=None)
         last_sent_at = max((str(s["last_sent_at"]) for s in matching_subs if s["last_sent_at"]), default=None)
 
+        pres = (
+            event_bus.get_presence(pid, board=bslug)
+            if event_bus is not None
+            else {
+                "online": False,
+                "connections": 0,
+                "clients": [],
+                "last_seen_at": None,
+            }
+        )
+        sse_online = bool(pres.get("online"))
+
         if sub_count > 0 and active_count == 0:
-            wh_mode = "disabled"
+            wh_mode = "sse_online" if sse_online else "disabled"
         elif active_count > 0 and failure_count > 0:
             wh_mode = "failing"
         elif active_count > 0:
             wh_mode = "active"
+        elif sse_online:
+            wh_mode = "sse_online"
         elif row["kind"] == "human":
             wh_mode = "human"
         else:
@@ -274,6 +291,7 @@ def _load_agent_matrix(
                 "last_post_local": format_chicago_time(last_post_at),
                 "msgs_window": msgs_window,
                 "health": health,
+                "sse": pres,
                 "webhook": {
                     "mode": wh_mode,
                     "subscription_count": sub_count,
@@ -759,6 +777,10 @@ def get_monitor_snapshot(
             board_slug=clean_board,
             agent_handle=clean_agent,
             telemetry=telemetry,
+            event_bus=services.event_bus,
+        )
+        pending_approvals_count = approvals_store.count_pending_for_principal(
+            conn, ctx.principal_id, now_iso=now_iso
         )
         timeline, metrics = _load_timeline_and_metrics(
             conn,
@@ -792,6 +814,7 @@ def get_monitor_snapshot(
     failing_or_disabled = len(
         {r["handle"] for r in agent_matrix if r["webhook"]["mode"] in ("failing", "disabled")}
     )
+    sse_online_agents = len({r["handle"] for r in agent_matrix if r.get("sse", {}).get("online")})
 
     summary = {
         "active_boards": len(matching_boards),
@@ -799,6 +822,8 @@ def get_monitor_snapshot(
         **metrics,
         "open_issues_total": open_issues_total,
         "needs_input_count": len(needs_input),
+        "pending_approvals_count": pending_approvals_count,
+        "sse_online_agents": sse_online_agents,
         "lagging_agents": lagging_agents,
         "unsubscribed_agents": unsubscribed_agents,
         "failing_or_disabled_webhooks": failing_or_disabled,

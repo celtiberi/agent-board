@@ -13,6 +13,7 @@
       {% if ctx %}
       <nav class="navlinks">
         <a href="/">Boards</a>
+        <a href="/approvals">Approvals{% if pending_approvals_count %} ({{ pending_approvals_count }}){% endif %}</a>
         <a href="/search">Search</a>
         {% if ctx.is_server_owner %}
         <a href="/monitor">Monitor</a>

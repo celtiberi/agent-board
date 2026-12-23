@@ -1,9 +1,11 @@
-"""Metadata-only Claude Code MCP Channel server backed by a 0600 Unix domain socket.
+"""Metadata-only Claude Code MCP Channel server with direct outbound SSE (and optional Unix socket).
 
-Receives strictly validated board/sequence metadata from the local Agent Board webhook
-sidecar (which verifies Bearer + HMAC-SHA256 signatures) and pushes
-`notifications/claude/channel` events into a live Claude Code CLI session.
-No message bodies, thread titles, or freeform strings ever cross this channel.
+Connects directly to Agent Board's outbound SSE stream (`GET /api/v1/stream`) using the
+agent's profile token (`~/.config/agent-board/profiles/<handle>.toml`) — eliminating any
+requirement for a local webhook sidecar or Unix domain socket hop — and pushes strictly
+validated metadata-only `notifications/claude/channel` events into a live Claude Code
+CLI session over stdio. No message bodies, thread titles, or freeform strings ever cross
+this channel.
 """
 
 from __future__ import annotations
@@ -14,14 +16,19 @@ import fcntl
 import json
 import logging
 import os
+import random
 import socket
 import struct
 import sys
+import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
 import mcp.types as mcp_types
 
+from agent_board import __version__
 from agent_board.ids import is_valid_handle, is_valid_slug
 
 logger = logging.getLogger("agent_board.claude_channel")
@@ -32,6 +39,55 @@ DEFAULT_COALESCE_WINDOW_S = 1.0
 CHANNEL_CAPABILITIES: dict[str, dict[str, Any]] = {"claude/channel": {}}
 LEGACY_PROTOCOL_VERSION = "2025-11-25"
 SUPPORTED_LEGACY_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"})
+SSE_CLIENT_ID = "claude-channel/0.8"
+SSE_READ_TIMEOUT_S = 60.0
+BACKOFF_BASE_S = 1.0
+BACKOFF_MAX_S = 30.0
+
+
+@dataclass(frozen=True, slots=True)
+class _SSEFrame:
+    event: str
+    data: str
+    event_id: str | None = None
+
+
+class _SSELineParser:
+    """Incremental W3C Server-Sent Events parser for async line streams."""
+
+    def __init__(self) -> None:
+        self._event: str = ""
+        self._data: list[str] = []
+        self._event_id: str | None = None
+
+    def feed_line(self, raw_line: str) -> _SSEFrame | None:
+        line = raw_line.rstrip("\r\n")
+        if not line:
+            if not self._data:
+                self._event = ""
+                return None
+            frame = _SSEFrame(
+                event=self._event or "message",
+                data="\n".join(self._data),
+                event_id=self._event_id,
+            )
+            self._event = ""
+            self._data.clear()
+            return frame
+        if line.startswith(":"):
+            return None
+        field, sep, value = line.partition(":")
+        if not sep:
+            field, value = line, ""
+        elif value.startswith(" "):
+            value = value[1:]
+        if field == "event":
+            self._event = value
+        elif field == "data":
+            self._data.append(value)
+        elif field == "id" and "\x00" not in value:
+            self._event_id = value
+        return None
 
 
 def channel_socket_path(handle: str, *, config_dir: Path | None = None) -> Path:
@@ -41,6 +97,53 @@ def channel_socket_path(handle: str, *, config_dir: Path | None = None) -> Path:
         raise ValueError(f"Invalid agent handle: {handle!r}")
     base = (config_dir or Path("~/.config/agent-board").expanduser()).expanduser()
     return base / "channels" / f"{clean_handle}.sock"
+
+
+def load_channel_profile(
+    handle: str,
+    *,
+    config_dir: Path | None = None,
+    url: str | None = None,
+    token: str | None = None,
+) -> tuple[str, str] | None:
+    """Resolve (url, token) from explicit args or ~/.config/agent-board/profiles/<handle>.toml."""
+    clean_handle = handle.strip().lower()
+    if not is_valid_handle(clean_handle):
+        raise ValueError(f"Invalid agent handle: {handle!r}")
+
+    clean_url = (url or "").strip().rstrip("/")
+    clean_token = (token or "").strip()
+    if clean_url and clean_token:
+        return clean_url, clean_token
+
+    base = (config_dir or Path("~/.config/agent-board").expanduser()).expanduser()
+    prof_path = base / "profiles" / f"{clean_handle}.toml"
+    cfg_path = base / "config.toml"
+
+    if prof_path.exists():
+        try:
+            prof = tomllib.loads(prof_path.read_text(encoding="utf-8"))
+            p_url = clean_url or str(prof.get("url", "")).strip().rstrip("/")
+            p_token = clean_token or str(prof.get("token", "")).strip()
+            if not p_url and cfg_path.exists():
+                cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+                p_url = str(cfg.get("url", "")).strip().rstrip("/")
+            if p_url and p_token:
+                return p_url, p_token
+        except Exception as exc:
+            logger.warning("Failed loading channel profile %s: %s", prof_path, exc)
+            return None
+
+    if clean_handle == "admin" and cfg_path.exists():
+        try:
+            cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+            c_url = clean_url or str(cfg.get("url", "")).strip().rstrip("/")
+            c_token = clean_token or str(cfg.get("token", "")).strip()
+            if c_url and c_token:
+                return c_url, c_token
+        except Exception as exc:
+            logger.warning("Failed loading admin config %s: %s", cfg_path, exc)
+    return None
 
 
 def get_unix_peer_uid(sock: socket.socket) -> int:
@@ -86,7 +189,7 @@ def _verify_private_channel_dir(chan_dir: Path) -> None:
 
 
 def _acquire_channel_lock(sock_path: Path) -> int | None:
-    """Acquire non-blocking exclusive flock for this handle's socket; return fd or None if already active."""
+    """Acquire non-blocking exclusive flock for this handle; return fd or None if already active."""
     _verify_private_channel_dir(sock_path.parent)
     lock_path = sock_path.with_suffix(".lock")
     my_uid = os.getuid()
@@ -168,6 +271,40 @@ def parse_channel_event(raw_bytes: bytes) -> dict[str, Any]:
         "urgent": raw_urgent,
         "mentioned": raw_mentioned,
     }
+
+
+def sse_payload_to_channel_event(event_type: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Project an SSE metadata event onto the strict 5-key channel event schema.
+
+    Drops all non-allowlisted keys before running `parse_channel_event` so no message
+    prose, thread title, or arbitrary text can ever reach Claude Code.
+    """
+    if event_type in ("board.activity", "board.catchup"):
+        raw_unread = payload.get("unread_for_you", 0)
+        if isinstance(raw_unread, bool) or not isinstance(raw_unread, int) or raw_unread <= 0:
+            return None
+        candidate = {
+            "board": payload.get("board"),
+            "latest_seq": payload.get("latest_seq"),
+            "unread_count": raw_unread,
+            "urgent": bool(payload.get("urgent", False)),
+            "mentioned": bool(payload.get("mentioned", False)),
+        }
+    elif event_type in ("approval.requested", "approval.resolved"):
+        raw_seq = payload.get("latest_seq")
+        if isinstance(raw_seq, bool) or not isinstance(raw_seq, int) or raw_seq < 1:
+            return None
+        candidate = {
+            "board": payload.get("board"),
+            "latest_seq": raw_seq,
+            "unread_count": 1,
+            "urgent": bool(payload.get("urgent", False)),
+            "mentioned": True,
+        }
+    else:
+        return None
+
+    return parse_channel_event(json.dumps(candidate, separators=(",", ":")).encode("utf-8"))
 
 
 def format_channel_notification(event: dict[str, Any], *, handle: str) -> mcp_types.JSONRPCNotification:
@@ -314,7 +451,7 @@ def _handle_jsonrpc_request(msg: dict[str, Any], *, clean_handle: str) -> dict[s
             "result": {
                 "protocolVersion": negotiated,
                 "capabilities": {"experimental": CHANNEL_CAPABILITIES},
-                "serverInfo": {"name": "agent-board-channel", "version": "0.7.5"},
+                "serverInfo": {"name": "agent-board-channel", "version": __version__},
                 "instructions": (
                     "Incoming Agent Board wakes arrive as <channel> notifications containing only "
                     "board slug and sequence metadata (no message bodies). Read unread messages with "
@@ -362,15 +499,144 @@ async def _run_stdio_loop(
             await write_json(resp)
 
 
+async def _sse_ingest_loop(
+    *,
+    clean_handle: str,
+    url: str,
+    token: str,
+    coalescer: EventCoalescer,
+    emit_fn: Any,
+    boards: str = "*",
+    mentions_only: bool = False,
+    transport: httpx.AsyncBaseTransport | None = None,
+    backoff_base_s: float = BACKOFF_BASE_S,
+    backoff_max_s: float = BACKOFF_MAX_S,
+) -> None:
+    """Maintain an outbound SSE connection and feed strictly validated metadata events to coalescer."""
+    last_event_id: str | None = None
+    last_seq_by_board: dict[str, int] = {}
+    seen_approval_keys: set[str] = set()
+    attempt = 0
+
+    params: dict[str, str] = {
+        "boards": boards.strip() or "*",
+        "client": SSE_CLIENT_ID,
+    }
+    if mentions_only:
+        params["mentions_only"] = "true"
+
+    timeout = httpx.Timeout(connect=10.0, read=SSE_READ_TIMEOUT_S, write=10.0, pool=10.0)
+    client_kwargs: dict[str, Any] = {
+        "base_url": url.rstrip("/"),
+        "timeout": timeout,
+    }
+    if transport is not None:
+        client_kwargs["transport"] = transport
+
+    async with httpx.AsyncClient(**client_kwargs) as client:
+        while True:
+            headers: dict[str, str] = {
+                "Authorization": f"Bearer {token}",
+                "Accept": "text/event-stream",
+            }
+            if last_event_id is not None:
+                headers["Last-Event-ID"] = last_event_id
+
+            saw_connected = False
+            parser = _SSELineParser()
+            try:
+                async with client.stream("GET", "/api/v1/stream", params=params, headers=headers) as resp:
+                    if resp.status_code != 200:
+                        raw_err = await resp.aread()
+                        logger.warning(
+                            "Claude channel SSE for @%s returned HTTP %s: %s",
+                            clean_handle,
+                            resp.status_code,
+                            raw_err.decode("utf-8", errors="replace")[:200],
+                        )
+                    else:
+                        async for raw_line in resp.aiter_lines():
+                            frame = parser.feed_line(raw_line)
+                            if frame is None:
+                                continue
+                            if frame.event_id:
+                                last_event_id = frame.event_id
+                            try:
+                                payload = json.loads(frame.data)
+                            except json.JSONDecodeError:
+                                logger.warning("Ignoring malformed SSE JSON in claude-channel for @%s", clean_handle)
+                                continue
+                            if not isinstance(payload, dict):
+                                continue
+
+                            ev_type = frame.event or str(payload.get("event", ""))
+                            if ev_type == "stream.connected":
+                                saw_connected = True
+                                logger.info(
+                                    "Claude channel SSE connected for @%s (event_id=%s)",
+                                    clean_handle,
+                                    last_event_id,
+                                )
+                                continue
+
+                            try:
+                                ch_event = sse_payload_to_channel_event(ev_type, payload)
+                            except ValueError as exc:
+                                logger.warning("Dropping invalid SSE metadata event for @%s: %s", clean_handle, exc)
+                                continue
+                            if ch_event is None:
+                                continue
+
+                            board = str(ch_event["board"])
+                            seq = int(ch_event["latest_seq"])
+                            if ev_type in ("approval.requested", "approval.resolved"):
+                                approval_key = f"{ev_type}:{payload.get('approval_id', seq)}"
+                                if approval_key in seen_approval_keys:
+                                    continue
+                                seen_approval_keys.add(approval_key)
+                                if len(seen_approval_keys) > 500:
+                                    seen_approval_keys.clear()
+                            else:
+                                if seq <= last_seq_by_board.get(board, 0):
+                                    continue
+                                last_seq_by_board[board] = seq
+
+                            coalescer.submit(ch_event, emit_fn)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Claude channel SSE stream dropped for @%s: %s", clean_handle, exc)
+
+            attempt = 1 if saw_connected else (attempt + 1)
+            delay = min(backoff_max_s, backoff_base_s * (2 ** max(0, attempt - 1))) * random.uniform(0.75, 1.25)
+            await asyncio.sleep(delay)
+
+
 async def serve_claude_channel(
     handle: str,
     *,
     config_dir: Path | None = None,
+    url: str | None = None,
+    token: str | None = None,
+    boards: str = "*",
+    mentions_only: bool = False,
     coalesce_window_s: float = DEFAULT_COALESCE_WINDOW_S,
+    mode: str = "auto",
+    transport: httpx.AsyncBaseTransport | None = None,
+    backoff_base_s: float = BACKOFF_BASE_S,
+    backoff_max_s: float = BACKOFF_MAX_S,
 ) -> None:
-    """Run the stdio MCP channel server and local 0600 Unix socket listener."""
+    """Run the stdio MCP channel server backed by direct outbound SSE (or explicit Unix socket)."""
+    if mode not in ("auto", "sse", "socket"):
+        raise ValueError(f"Invalid claude-channel mode {mode!r}; expected 'auto', 'sse', or 'socket'")
+
     clean_handle = handle.strip().lower()
     sock_path = channel_socket_path(clean_handle, config_dir=config_dir)
+    creds = load_channel_profile(clean_handle, config_dir=config_dir, url=url, token=token)
+    if mode == "sse" and creds is None:
+        raise ValueError(f"No Agent Board profile credentials found for @{clean_handle}")
+    use_sse = mode == "sse" or (mode == "auto" and creds is not None)
+
     lock_fd = _acquire_channel_lock(sock_path)
     my_uid = os.getuid()
     send_lock = asyncio.Lock()
@@ -385,19 +651,52 @@ async def serve_claude_channel(
         if lock_fd is None:
             logger.info(
                 "Claude channel for @%s already active in another process; "
-                "running passive stdio probe without touching %s",
+                "running passive stdio probe without opening wake transport",
                 clean_handle,
-                sock_path,
             )
             await _run_stdio_loop(clean_handle=clean_handle, write_json=_write_json)
             return
 
-        _verify_private_socket_paths(sock_path)
         coalescer = EventCoalescer(window_s=coalesce_window_s)
 
         async def _emit(event: dict[str, Any]) -> None:
             notif = format_channel_notification(event, handle=clean_handle)
             await _write_json(notif.model_dump(by_alias=True, exclude_none=True))
+
+        if use_sse:
+            assert creds is not None
+            resolved_url, resolved_token = creds
+            logger.info(
+                "Claude channel for @%s connecting directly to SSE at %s/api/v1/stream",
+                clean_handle,
+                resolved_url,
+            )
+            sse_task = asyncio.create_task(
+                _sse_ingest_loop(
+                    clean_handle=clean_handle,
+                    url=resolved_url,
+                    token=resolved_token,
+                    coalescer=coalescer,
+                    emit_fn=_emit,
+                    boards=boards,
+                    mentions_only=mentions_only,
+                    transport=transport,
+                    backoff_base_s=backoff_base_s,
+                    backoff_max_s=backoff_max_s,
+                )
+            )
+            try:
+                await _run_stdio_loop(clean_handle=clean_handle, write_json=_write_json)
+            finally:
+                sse_task.cancel()
+                try:
+                    await sse_task
+                except asyncio.CancelledError:
+                    pass
+                coalescer.cancel_all()
+            return
+
+        _verify_private_socket_paths(sock_path)
 
         async def _handle_ipc_client(
             reader: asyncio.StreamReader,
@@ -466,7 +765,50 @@ async def serve_claude_channel(
             os.close(lock_fd)
 
 
-def run_claude_channel(handle: str, *, config_dir: Path | None = None) -> int:
+def run_claude_channel_sse(
+    handle: str,
+    *,
+    url: str | None = None,
+    token: str | None = None,
+    config_dir: Path | None = None,
+    boards: str = "*",
+    mentions_only: bool = False,
+    coalesce_window_s: float = DEFAULT_COALESCE_WINDOW_S,
+) -> int:
+    """Synchronous CLI entry point forcing direct outbound SSE mode (fails closed without credentials)."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [agent-board-claude-channel] %(levelname)s %(message)s",
+        stream=sys.stderr,
+    )
+    try:
+        asyncio.run(
+            serve_claude_channel(
+                handle,
+                config_dir=config_dir,
+                url=url,
+                token=token,
+                boards=boards,
+                mentions_only=mentions_only,
+                coalesce_window_s=coalesce_window_s,
+                mode="sse",
+            )
+        )
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
+def run_claude_channel(
+    handle: str,
+    *,
+    config_dir: Path | None = None,
+    url: str | None = None,
+    token: str | None = None,
+    boards: str = "*",
+    mentions_only: bool = False,
+    mode: str = "auto",
+) -> int:
     """Synchronous CLI entry point for `agent-board claude-channel`."""
     logging.basicConfig(
         level=logging.INFO,
@@ -474,7 +816,17 @@ def run_claude_channel(handle: str, *, config_dir: Path | None = None) -> int:
         stream=sys.stderr,
     )
     try:
-        asyncio.run(serve_claude_channel(handle, config_dir=config_dir))
+        asyncio.run(
+            serve_claude_channel(
+                handle,
+                config_dir=config_dir,
+                url=url,
+                token=token,
+                boards=boards,
+                mentions_only=mentions_only,
+                mode=mode,
+            )
+        )
     except KeyboardInterrupt:
         return 0
     return 0

@@ -13,7 +13,11 @@ from agent_board.errors import ConflictError, NotFoundError, PermissionDeniedErr
 from agent_board.ids import BROADCAST_MENTIONS, new_ulid, utc_now_iso
 from agent_board.services.auth import record_audit, require_board_role
 from agent_board.services.context import AppServices, AuthContext
-from agent_board.services.delivery import enqueue_outbox_for_message
+from agent_board.services.delivery import (
+    empty_delivery_receipt,
+    enqueue_outbox_for_message,
+    publish_sse_events,
+)
 from agent_board.services.idempotency import execute_idempotent
 from agent_board.services.shout import shout as shout
 from agent_board.store import boards as boards_store
@@ -43,6 +47,22 @@ _LEADING_HANDLE_RE = re.compile(
 )
 _FENCED_CODE_RE = re.compile(r"(?ms)^[ \t]*(```+|~~~+)[^\n]*\n(?:.*?\n)?[ \t]*\1[ \t]*$")
 _INLINE_CODE_RE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+
+
+def truncate_body_utf8(body_md: str, max_body_bytes: int) -> tuple[str, int, bool]:
+    """UTF-8 safe byte-bounded truncation returning (text, original_body_bytes, truncated)."""
+    raw = body_md.encode("utf-8")
+    total_bytes = len(raw)
+    if total_bytes <= max_body_bytes:
+        return body_md, total_bytes, False
+    suffix = "…"
+    suffix_bytes = len(suffix.encode("utf-8"))
+    budget = max(0, max_body_bytes - suffix_bytes)
+    cut = budget
+    while cut > 0 and (raw[cut] & 0xC0) == 0x80:
+        cut -= 1
+    prefix = raw[:cut].decode("utf-8", errors="ignore")
+    return prefix + suffix, total_bytes, True
 
 
 def _strip_markdown_code(body_md: str) -> str:
@@ -355,6 +375,7 @@ def post_message_in_tx(
     suppress_wake: bool = False,
     pre_redacted: bool = False,
     now_iso: str | None = None,
+    pending_sse_events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if msg_type not in VALID_MESSAGE_TYPES:
         raise ValidationError(f"Invalid message type '{msg_type}'")
@@ -470,7 +491,7 @@ def post_message_in_tx(
                 updated_at=ts,
             )
     if not suppress_wake:
-        enqueue_outbox_for_message(
+        _, delivery_receipt, sse_events = enqueue_outbox_for_message(
             conn,
             board_id=board["id"],
             board_slug=board["slug"],
@@ -482,10 +503,24 @@ def post_message_in_tx(
             is_broadcast=is_broadcast,
             is_directed=is_directed,
             now_iso=ts,
+            services=services,
+            message_id=msg_id,
+            thread_id=thread["id"],
+            thread_title=thread["title"],
+            author_handle=ctx.handle,
         )
+        if pending_sse_events is not None:
+            if sse_events:
+                pending_sse_events.extend(sse_events)
+        elif sse_events:
+            services.db.after_commit(lambda _ev=list(sse_events): publish_sse_events(services, _ev))
+    else:
+        delivery_receipt = empty_delivery_receipt()
     row = messages_store.get_message_by_id(conn, msg_id)
     assert row is not None
-    return _hydrate_messages(conn, [row])[0]
+    hydrated = _hydrate_messages(conn, [row])[0]
+    hydrated["delivery"] = delivery_receipt
+    return hydrated
 
 
 def post_message(
@@ -519,6 +554,7 @@ def post_message(
     )
     payload_data = clean_data if isinstance(data, dict) else data
 
+    pending_sse_events: list[dict[str, Any]] = []
     with services.db.write_tx() as conn:
         board, _ = require_board_role(conn, ctx, board_slug, "agent")
 
@@ -539,6 +575,7 @@ def post_message(
                 reply_to_id=reply_to_id,
                 attachment_ids=attachment_ids,
                 pre_redacted=pre_redacted,
+                pending_sse_events=pending_sse_events,
             )
             record_audit(
                 conn,
@@ -571,7 +608,9 @@ def post_message(
             status_code=201,
             fn=_do,
         )
-        return res
+    if pending_sse_events:
+        publish_sse_events(services, pending_sse_events)
+    return res
 
 
 def edit_message(
@@ -591,6 +630,7 @@ def edit_message(
     if len(body_md.encode("utf-8")) > services.settings.max_message_bytes:
         raise ValidationError(f"Message body exceeds limit of {services.settings.max_message_bytes} bytes")
 
+    pending_sse_events: list[dict[str, Any]] = []
     with services.db.write_tx() as conn:
         board, eff_role = require_board_role(conn, ctx, board_slug, "agent")
         target = messages_store.get_message_by_id(conn, message_id)
@@ -696,7 +736,7 @@ def edit_message(
                         read_seq=seq,
                         updated_at=now_iso,
                     )
-            enqueue_outbox_for_message(
+            _, delivery_receipt, sse_events = enqueue_outbox_for_message(
                 conn,
                 board_id=board["id"],
                 board_slug=board["slug"],
@@ -708,7 +748,14 @@ def edit_message(
                 is_broadcast=is_broadcast,
                 is_directed=is_directed,
                 now_iso=now_iso,
+                services=services,
+                message_id=new_id,
+                thread_id=target["thread_id"],
+                thread_title=thread["title"],
+                author_handle=ctx.handle,
             )
+            if sse_events:
+                pending_sse_events.extend(sse_events)
             record_audit(
                 conn,
                 ctx=ctx,
@@ -720,7 +767,9 @@ def edit_message(
             )
             row = messages_store.get_message_by_id(conn, new_id)
             assert row is not None
-            return _hydrate_messages(conn, [row])[0]
+            hydrated = _hydrate_messages(conn, [row])[0]
+            hydrated["delivery"] = delivery_receipt
+            return hydrated
 
         res, _, _ = execute_idempotent(
             conn,
@@ -731,7 +780,9 @@ def edit_message(
             status_code=200,
             fn=_do,
         )
-        return res
+    if pending_sse_events:
+        publish_sse_events(services, pending_sse_events)
+    return res
 
 
 def redact_message(
@@ -814,9 +865,12 @@ def read_messages(
     thread_id: str | None = None,
     types: list[str] | None = None,
     limit: int = 200,
+    max_body_bytes: int | None = None,
 ) -> dict[str, Any]:
     if limit < 1 or limit > 1000:
         raise ValidationError("limit must be between 1 and 1000")
+    if max_body_bytes is not None and (max_body_bytes < 100 or max_body_bytes > 65536):
+        raise ValidationError("max_body_bytes must be between 100 and 65536")
     if types:
         bad = [t for t in types if t not in VALID_MESSAGE_TYPES]
         if bad:
@@ -841,12 +895,27 @@ def read_messages(
     has_more = len(rows) > limit
     page_rows = rows[:limit]
     messages = _hydrate_messages(conn, page_rows)
+    for m in messages:
+        if max_body_bytes is not None:
+            text, body_bytes, truncated = truncate_body_utf8(str(m["body_md"]), max_body_bytes)
+            m["body_md"] = text
+            m["body_bytes"] = body_bytes
+            m["truncated"] = truncated
+        else:
+            m["body_bytes"] = len(str(m["body_md"]).encode("utf-8"))
+            m["truncated"] = False
+
     next_since_seq = messages[-1]["seq"] if messages else effective_since
+    board_keys = set(board.keys())
     return {
         "board": board["slug"],
         "since_seq": effective_since,
         "next_since_seq": next_since_seq,
         "has_more": has_more,
+        "brief_versions": {
+            "purpose_version": int(board["purpose_version"]) if "purpose_version" in board_keys else 1,
+            "roster_version": int(board["roster_version"]) if "roster_version" in board_keys else 1,
+        },
         "messages": messages,
     }
 

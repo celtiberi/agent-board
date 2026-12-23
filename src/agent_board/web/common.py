@@ -12,6 +12,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from agent_board.errors import PermissionDeniedError
+from agent_board.services import approvals as approvals_svc
 from agent_board.services import auth as auth_svc
 from agent_board.services.context import AppServices, AuthContext
 from agent_board.web.rendering import (
@@ -65,11 +66,18 @@ def _render(
     flash_error: str | None = None,
     **kwargs: Any,
 ) -> HTMLResponse:
+    pending_approvals_count = 0
+    if ctx is not None:
+        try:
+            pending_approvals_count = approvals_svc.count_pending_approvals(_services(request), ctx)
+        except Exception:
+            pending_approvals_count = 0
     return _TEMPLATES.TemplateResponse(
         request,
         template_name,
         context={
             "ctx": ctx,
+            "pending_approvals_count": pending_approvals_count,
             "flash_ok": flash_ok or request.query_params.get("ok"),
             "flash_error": flash_error or request.query_params.get("err"),
             **kwargs,

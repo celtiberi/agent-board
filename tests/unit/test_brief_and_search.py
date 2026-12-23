@@ -100,7 +100,7 @@ def test_brief_tasks_questions_and_40_decision_fallback(env: BoardTestEnv) -> No
     assert brief_svc.get_brief(env.services, env.bob_ctx, board_slug="alpha")["open_tasks_for_caller"] == []
     assert brief_svc.get_brief(env.services, env.owner_ctx, board_slug="alpha")["unanswered_questions_for_caller"] == []
 
-    # Add 41 decisions -> titles-only fallback
+    # Add 41 decisions -> compact default stays lean; full view triggers titles-only fallback
     for i in range(41):
         decisions_svc.record_decision(
             env.services,
@@ -111,7 +111,12 @@ def test_brief_tasks_questions_and_40_decision_fallback(env: BoardTestEnv) -> No
             decided_by="owner",
             decided_on="2026-11-16",
         )
-    large_brief = brief_svc.get_brief(env.services, env.bob_ctx, board_slug="alpha")
+    compact_brief = brief_svc.get_brief(env.services, env.bob_ctx, board_slug="alpha")
+    assert compact_brief["view"] == "compact"
+    assert compact_brief["counts"]["active_decisions"] == 41
+    assert "Detailed architectural statement number 0" not in compact_brief["markdown"]
+
+    large_brief = brief_svc.get_brief(env.services, env.bob_ctx, board_slug="alpha", view="full")
     assert large_brief["decisions_titles_only"] is True
     assert "Showing decision titles only" in large_brief["markdown"]
 
@@ -221,9 +226,10 @@ def test_brief_lists_members_and_tags(env: BoardTestEnv) -> None:
     by_handle = {m["handle"]: m for m in brief["members"]}
     assert by_handle["bob"]["tags"] == ["qa"]
     assert by_handle["mac-dev-ai"]["tags"] == ["dev", "infra"]
-    assert "**Members:**" in brief["markdown"]
-    assert "@bob [qa]" in brief["markdown"]
-    assert "@mac-dev-ai [dev, infra]" in brief["markdown"]
+    assert "## Roster" in brief["markdown"]
+    assert "| Handle | Kind | Tags | Role | Wake | DND |" in brief["markdown"]
+    assert "| @bob | agent | qa |" in brief["markdown"]
+    assert "| @mac-dev-ai | agent | dev, infra |" in brief["markdown"]
 
 
 def test_brief_to_inferred_tasks_questions_and_self_post_cursor(env: BoardTestEnv) -> None:

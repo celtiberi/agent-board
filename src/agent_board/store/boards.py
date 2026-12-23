@@ -119,7 +119,19 @@ def update_board(
     purpose: str,
     settings_json: str,
     archived_at: str | None,
+    bump_purpose_version: bool = False,
 ) -> None:
+    if bump_purpose_version:
+        conn.execute(
+            """
+            UPDATE boards
+            SET name = ?, purpose = ?, settings_json = ?, archived_at = ?,
+                purpose_version = purpose_version + 1
+            WHERE id = ?
+            """,
+            (name, purpose, settings_json, archived_at, board_id),
+        )
+        return
     conn.execute(
         """
         UPDATE boards
@@ -127,6 +139,24 @@ def update_board(
         WHERE id = ?
         """,
         (name, purpose, settings_json, archived_at, board_id),
+    )
+
+
+def bump_roster_version(conn: sqlite3.Connection, board_id: str) -> None:
+    conn.execute(
+        "UPDATE boards SET roster_version = roster_version + 1 WHERE id = ?",
+        (board_id,),
+    )
+
+
+def bump_roster_version_for_principal(conn: sqlite3.Connection, principal_id: str) -> None:
+    conn.execute(
+        """
+        UPDATE boards
+        SET roster_version = roster_version + 1
+        WHERE id IN (SELECT board_id FROM memberships WHERE principal_id = ?)
+        """,
+        (principal_id,),
     )
 
 
@@ -199,7 +229,7 @@ def list_memberships_for_board(conn: sqlite3.Connection, board_id: str) -> list[
     return conn.execute(
         """
         SELECT m.*, p.handle, p.display_name, p.kind, p.disabled_at, p.tags,
-               p.dnd_until, p.dnd_reason
+               p.dnd_until, p.dnd_reason, p.role_summary
         FROM memberships m
         JOIN principals p ON p.id = m.principal_id
         WHERE m.board_id = ?
@@ -207,6 +237,20 @@ def list_memberships_for_board(conn: sqlite3.Connection, board_id: str) -> list[
         """,
         (board_id,),
     ).fetchall()
+
+
+def update_membership_role_override(
+    conn: sqlite3.Connection,
+    *,
+    board_id: str,
+    principal_id: str,
+    role_override: str | None,
+) -> int:
+    cur = conn.execute(
+        "UPDATE memberships SET role_override = ? WHERE board_id = ? AND principal_id = ?",
+        (role_override, board_id, principal_id),
+    )
+    return cur.rowcount
 
 
 def list_all_memberships(conn: sqlite3.Connection) -> list[sqlite3.Row]:
@@ -240,10 +284,10 @@ def insert_thread(
 ) -> None:
     conn.execute(
         """
-        INSERT INTO threads (id, board_id, title, created_by, created_at)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO threads (id, board_id, title, created_by, created_at, state, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'open', ?)
         """,
-        (thread_id, board_id, title, created_by, created_at),
+        (thread_id, board_id, title, created_by, created_at, created_at),
     )
 
 
@@ -252,12 +296,14 @@ def get_thread_by_id(conn: sqlite3.Connection, thread_id: str) -> sqlite3.Row | 
         """
         SELECT t.*, p.handle AS created_by_handle,
                hp.handle AS handoff_updated_by_handle,
+               op.handle AS owner_handle,
                (SELECT COUNT(DISTINCT m.root_id) FROM messages m WHERE m.thread_id = t.id) AS message_count,
                COALESCE((SELECT MAX(m.seq) FROM messages m WHERE m.thread_id = t.id), 0) AS last_seq,
                (SELECT MAX(m.created_at) FROM messages m WHERE m.thread_id = t.id) AS last_activity_at
         FROM threads t
         JOIN principals p ON p.id = t.created_by
         LEFT JOIN principals hp ON hp.id = t.handoff_updated_by
+        LEFT JOIN principals op ON op.id = t.owner_id
         WHERE t.id = ?
         """,
         (thread_id,),
@@ -269,12 +315,14 @@ def get_open_thread_by_title(conn: sqlite3.Connection, board_id: str, title: str
         """
         SELECT t.*, p.handle AS created_by_handle,
                hp.handle AS handoff_updated_by_handle,
+               op.handle AS owner_handle,
                (SELECT COUNT(DISTINCT m.root_id) FROM messages m WHERE m.thread_id = t.id) AS message_count,
                COALESCE((SELECT MAX(m.seq) FROM messages m WHERE m.thread_id = t.id), 0) AS last_seq,
                (SELECT MAX(m.created_at) FROM messages m WHERE m.thread_id = t.id) AS last_activity_at
         FROM threads t
         JOIN principals p ON p.id = t.created_by
         LEFT JOIN principals hp ON hp.id = t.handoff_updated_by
+        LEFT JOIN principals op ON op.id = t.owner_id
         WHERE t.board_id = ? AND LOWER(t.title) = LOWER(?) AND t.closed_at IS NULL
         LIMIT 1
         """,
@@ -287,12 +335,14 @@ def get_thread_by_title(conn: sqlite3.Connection, board_id: str, title: str) -> 
         """
         SELECT t.*, p.handle AS created_by_handle,
                hp.handle AS handoff_updated_by_handle,
+               op.handle AS owner_handle,
                (SELECT COUNT(DISTINCT m.root_id) FROM messages m WHERE m.thread_id = t.id) AS message_count,
                COALESCE((SELECT MAX(m.seq) FROM messages m WHERE m.thread_id = t.id), 0) AS last_seq,
                (SELECT MAX(m.created_at) FROM messages m WHERE m.thread_id = t.id) AS last_activity_at
         FROM threads t
         JOIN principals p ON p.id = t.created_by
         LEFT JOIN principals hp ON hp.id = t.handoff_updated_by
+        LEFT JOIN principals op ON op.id = t.owner_id
         WHERE t.board_id = ? AND LOWER(t.title) = LOWER(?)
         ORDER BY t.created_at DESC
         LIMIT 1
@@ -304,19 +354,25 @@ def get_thread_by_title(conn: sqlite3.Connection, board_id: str, title: str) -> 
 def list_threads(conn: sqlite3.Connection, board_id: str, *, state: str = "open") -> list[sqlite3.Row]:
     where_state = ""
     if state == "open":
-        where_state = "AND t.closed_at IS NULL"
-    elif state == "closed":
-        where_state = "AND t.closed_at IS NOT NULL"
+        where_state = "AND t.state IN ('open', 'claimed', 'blocked') AND t.closed_at IS NULL"
+    elif state == "claimed":
+        where_state = "AND t.state = 'claimed'"
+    elif state == "blocked":
+        where_state = "AND t.state = 'blocked'"
+    elif state in ("done", "closed"):
+        where_state = "AND (t.state = 'done' OR t.closed_at IS NOT NULL)"
     return conn.execute(
         f"""
         SELECT t.*, p.handle AS created_by_handle,
                hp.handle AS handoff_updated_by_handle,
+               op.handle AS owner_handle,
                (SELECT COUNT(DISTINCT m.root_id) FROM messages m WHERE m.thread_id = t.id) AS message_count,
                COALESCE((SELECT MAX(m.seq) FROM messages m WHERE m.thread_id = t.id), 0) AS last_seq,
                (SELECT MAX(m.created_at) FROM messages m WHERE m.thread_id = t.id) AS last_activity_at
         FROM threads t
         JOIN principals p ON p.id = t.created_by
         LEFT JOIN principals hp ON hp.id = t.handoff_updated_by
+        LEFT JOIN principals op ON op.id = t.owner_id
         WHERE t.board_id = ? {where_state}
         ORDER BY COALESCE(last_activity_at, t.created_at) DESC, t.created_at DESC
         """,
@@ -324,8 +380,51 @@ def list_threads(conn: sqlite3.Connection, board_id: str, *, state: str = "open"
     ).fetchall()
 
 
-def set_thread_closed(conn: sqlite3.Connection, thread_id: str, closed_at: str | None) -> None:
-    conn.execute("UPDATE threads SET closed_at = ? WHERE id = ?", (closed_at, thread_id))
+def set_thread_closed(
+    conn: sqlite3.Connection,
+    thread_id: str,
+    closed_at: str | None,
+    *,
+    updated_at: str | None = None,
+) -> None:
+    if closed_at is not None:
+        conn.execute(
+            """
+            UPDATE threads
+            SET closed_at = ?, state = 'done', blocked_reason = NULL, updated_at = ?
+            WHERE id = ?
+            """,
+            (closed_at, updated_at or closed_at, thread_id),
+        )
+        return
+    conn.execute(
+        """
+        UPDATE threads
+        SET closed_at = NULL, state = 'open', updated_at = COALESCE(?, updated_at)
+        WHERE id = ?
+        """,
+        (updated_at, thread_id),
+    )
+
+
+def set_thread_state(
+    conn: sqlite3.Connection,
+    *,
+    thread_id: str,
+    state: str,
+    owner_id: str | None,
+    blocked_reason: str | None,
+    closed_at: str | None,
+    updated_at: str,
+) -> None:
+    conn.execute(
+        """
+        UPDATE threads
+        SET state = ?, owner_id = ?, blocked_reason = ?, closed_at = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (state, owner_id, blocked_reason, closed_at, updated_at, thread_id),
+    )
 
 
 def set_thread_handoff(
@@ -339,10 +438,11 @@ def set_thread_handoff(
     conn.execute(
         """
         UPDATE threads
-        SET handoff_md = ?, handoff_updated_by = ?, handoff_updated_at = ?
+        SET handoff_md = ?, handoff_updated_by = ?, handoff_updated_at = ?,
+            updated_at = COALESCE(?, updated_at)
         WHERE id = ?
         """,
-        (handoff_md, updated_by, updated_at, thread_id),
+        (handoff_md, updated_by, updated_at, updated_at, thread_id),
     )
 
 
@@ -350,12 +450,15 @@ def list_thread_handoffs(conn: sqlite3.Connection, board_id: str, *, limit: int 
     return conn.execute(
         """
         SELECT t.id AS thread_id, t.title AS thread_title,
+               t.state AS thread_state, op.handle AS owner_handle,
                t.handoff_md, t.handoff_updated_at,
                hp.handle AS updated_by_handle
         FROM threads t
         LEFT JOIN principals hp ON hp.id = t.handoff_updated_by
+        LEFT JOIN principals op ON op.id = t.owner_id
         WHERE t.board_id = ?
           AND t.closed_at IS NULL
+          AND t.state != 'done'
           AND t.handoff_md IS NOT NULL
           AND TRIM(t.handoff_md) != ''
         ORDER BY t.handoff_updated_at DESC, t.created_at DESC

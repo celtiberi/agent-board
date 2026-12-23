@@ -67,6 +67,13 @@ def update_principal_tags(conn: sqlite3.Connection, principal_id: str, tags_json
     )
 
 
+def update_principal_role_summary(conn: sqlite3.Connection, principal_id: str, role_summary: str) -> None:
+    conn.execute(
+        "UPDATE principals SET role_summary = ? WHERE id = ?",
+        (role_summary, principal_id),
+    )
+
+
 def update_principal_identity(
     conn: sqlite3.Connection,
     principal_id: str,

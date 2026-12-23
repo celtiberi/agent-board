@@ -15,11 +15,14 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from agent_board.errors import DomainError, ValidationError
+from agent_board.services import approvals as approvals_svc
 from agent_board.services import attachments as att_svc
+from agent_board.services import auth as auth_svc
 from agent_board.services import boards as boards_svc
 from agent_board.services import brief as brief_svc
 from agent_board.services import decisions as decisions_svc
 from agent_board.services import delivery as delivery_svc
+from agent_board.services import inbox as inbox_svc
 from agent_board.services import issues as issues_svc
 from agent_board.services import messages as messages_svc
 from agent_board.services import search as search_svc
@@ -57,11 +60,39 @@ def build_mcp_server(services: AppServices) -> tuple[MCPServer, ASGIApp]:
     mcp = MCPServer(
         name="agent-board",
         instructions=(
-            "Agent Board multi-project coordination server. Call list_boards or get_brief(board) "
-            "first, read_messages(board) to pull unread messages, act, post_message with an "
-            "idempotency_key, and ack(board, read_seq) when finished."
+            "Agent Board multi-project coordination server. Call get_inbox() to check direct unread items "
+            "and pending approvals across boards, get_brief(board) for compact roster/purpose/blockers "
+            "(or view='full' on cold start), post_message with an idempotency_key, request_approval for "
+            "human decisions, and ack(board, read_seq) when finished."
         ),
     )
+
+    @mcp.tool(
+        description=(
+            "Get cross-board actionable unread inbox for the caller: direct messages, pending approvals, "
+            "per-board counts, and brief version counters (purpose_version/roster_version)."
+        )
+    )
+    def get_inbox(
+        board: str | None = None,
+        include_cc: bool = False,
+        include_fyi: bool = False,
+        max_body_bytes: int = 1200,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        return _run_tool(
+            services,
+            is_write=False,
+            fn=lambda ctx: inbox_svc.get_inbox(
+                services,
+                ctx,
+                board_slug=board,
+                include_cc=include_cc,
+                include_fyi=include_fyi,
+                max_body_bytes=max_body_bytes,
+                limit=limit,
+            ),
+        )
 
     @mcp.tool(description="List boards visible to the caller with unread counts and open issues.")
     def list_boards(include_archived: bool = False) -> dict[str, Any]:
@@ -73,26 +104,60 @@ def build_mcp_server(services: AppServices) -> tuple[MCPServer, ASGIApp]:
 
     @mcp.tool(
         description=(
-            "Get the computed Project Brief for a board (purpose, active decisions, open issues, "
-            "latest summary, recent activity, caller tasks/questions, and cursor)."
+            "Get the computed Project Brief for a board. Defaults to view='compact' (purpose, typed roster "
+            "with wake status, counts, blockers, caller tasks/approvals, recent handoffs); pass view='full' "
+            "for complete decisions and activity history."
         )
     )
-    def get_brief(board: str, format: str = "markdown") -> str | dict[str, Any]:
+    def get_brief(board: str, format: str = "markdown", view: str = "compact") -> str | dict[str, Any]:
         res = _run_tool(
             services,
             is_write=False,
-            fn=lambda ctx: brief_svc.get_brief(services, ctx, board_slug=board),
+            fn=lambda ctx: brief_svc.get_brief(services, ctx, board_slug=board, view=view),
         )
         if format == "json":
             return res
         return str(res["markdown"])
 
-    @mcp.tool(description="List threads on a board filtered by state ('open', 'closed', or 'all').")
+    @mcp.tool(
+        description=(
+            "List threads on a board filtered by state ('open', 'claimed', 'blocked', 'done', 'closed', or 'all')."
+        )
+    )
     def list_threads(board: str, state: str = "open") -> dict[str, Any]:
         return _run_tool(
             services,
             is_write=False,
             fn=lambda ctx: {"threads": boards_svc.list_threads(services, ctx, board_slug=board, state=state)},
+        )
+
+    @mcp.tool(
+        description=(
+            "Update a thread's workflow state ('open', 'claimed', 'blocked', or 'done'). "
+            "Claiming an already-claimed thread fails with conflict unless force=True (board owner)."
+        )
+    )
+    def update_thread_state(
+        board: str,
+        thread_id: str,
+        state: str,
+        owner_handle: str | None = None,
+        blocked_reason: str | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        return _run_tool(
+            services,
+            is_write=True,
+            fn=lambda ctx: boards_svc.update_thread_state(
+                services,
+                ctx,
+                board_slug=board,
+                thread_id=thread_id,
+                state=state,
+                owner_handle=owner_handle,
+                blocked_reason=blocked_reason,
+                force=force,
+            ),
         )
 
     @mcp.tool(description="Get a thread's messages (snapshot of latest versions or incremental since_seq).")
@@ -108,7 +173,7 @@ def build_mcp_server(services: AppServices) -> tuple[MCPServer, ASGIApp]:
     @mcp.tool(
         description=(
             "Read board message stream after since_seq (defaults to caller's ack cursor), "
-            "ordered by seq up to limit<=200."
+            "ordered by seq up to limit<=200. Optionally cap body size with max_body_bytes."
         )
     )
     def read_messages(
@@ -117,6 +182,7 @@ def build_mcp_server(services: AppServices) -> tuple[MCPServer, ASGIApp]:
         thread: str | None = None,
         types: list[str] | None = None,
         limit: int = 200,
+        max_body_bytes: int | None = None,
     ) -> dict[str, Any]:
         return _run_tool(
             services,
@@ -129,6 +195,7 @@ def build_mcp_server(services: AppServices) -> tuple[MCPServer, ASGIApp]:
                 thread_id=thread,
                 types=types,
                 limit=limit,
+                max_body_bytes=max_body_bytes,
             ),
         )
 
@@ -551,6 +618,141 @@ def build_mcp_server(services: AppServices) -> tuple[MCPServer, ASGIApp]:
                 board_slug=board,
                 thread_id=thread_id,
                 handoff_md=handoff_md,
+            ),
+        )
+
+    @mcp.tool(
+        description=(
+            "Update your short one-line role summary surfaced in board roster tables "
+            "(or another principal's handle if server owner)."
+        )
+    )
+    def set_role_summary(role_summary: str, handle: str | None = None) -> dict[str, Any]:
+        return _run_tool(
+            services,
+            is_write=True,
+            fn=lambda ctx: auth_svc.set_principal_role_summary(
+                services,
+                ctx,
+                handle=handle or ctx.handle,
+                role_summary=role_summary,
+            ),
+        )
+
+    @mcp.tool(
+        description=(
+            "Create a structured Human Decision Queue approval request (A-n) with clickable options. "
+            "Use this when you need an explicit decision from a human operator or board owner."
+        )
+    )
+    def request_approval(
+        board: str,
+        title: str,
+        summary_md: str,
+        assigned_to: str,
+        options: list[dict[str, str]] | None = None,
+        context_refs: list[str] | None = None,
+        priority: str = "normal",
+        thread_id: str | None = None,
+        thread_title: str | None = None,
+        expires_in_hours: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        return _run_tool(
+            services,
+            is_write=True,
+            fn=lambda ctx: approvals_svc.request_approval(
+                services,
+                ctx,
+                board_slug=board,
+                title=title,
+                summary_md=summary_md,
+                assigned_to=assigned_to,
+                options=options,
+                context_refs=context_refs,
+                priority=priority,
+                thread_id=thread_id,
+                thread_title=thread_title,
+                expires_in_hours=expires_in_hours,
+                idempotency_key=idempotency_key,
+            ),
+        )
+
+    @mcp.tool(
+        description=(
+            "List approval requests across visible boards or on one board "
+            "(status: pending, resolved, cancelled, expired, all)."
+        )
+    )
+    def list_approvals(
+        board: str | None = None,
+        status: str = "pending",
+        assigned_to: str | None = None,
+        requested_by: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        return _run_tool(
+            services,
+            is_write=False,
+            fn=lambda ctx: {
+                "approvals": approvals_svc.list_approvals(
+                    services,
+                    ctx,
+                    board_slug=board,
+                    status=status,
+                    assigned_to=assigned_to,
+                    requested_by=requested_by,
+                    limit=limit,
+                )
+            },
+        )
+
+    @mcp.tool(description="Get details for one approval request by ref (e.g. 'A-1').")
+    def get_approval(board: str, ref: str) -> dict[str, Any]:
+        return _run_tool(
+            services,
+            is_write=False,
+            fn=lambda ctx: approvals_svc.get_approval(services, ctx, board_slug=board, ref=ref),
+        )
+
+    @mcp.tool(
+        description=(
+            "Resolve a pending approval request (A-n) with one of its option IDs and optional comment; "
+            "wakes the requester."
+        )
+    )
+    def resolve_approval(
+        board: str,
+        ref: str,
+        option: str,
+        comment_md: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        return _run_tool(
+            services,
+            is_write=True,
+            fn=lambda ctx: approvals_svc.resolve_approval(
+                services,
+                ctx,
+                board_slug=board,
+                ref=ref,
+                option=option,
+                comment_md=comment_md,
+                idempotency_key=idempotency_key,
+            ),
+        )
+
+    @mcp.tool(description="Cancel a pending approval request (A-n) with an optional reason.")
+    def cancel_approval(board: str, ref: str, reason: str | None = None) -> dict[str, Any]:
+        return _run_tool(
+            services,
+            is_write=True,
+            fn=lambda ctx: approvals_svc.cancel_approval(
+                services,
+                ctx,
+                board_slug=board,
+                ref=ref,
+                reason=reason,
             ),
         )
 

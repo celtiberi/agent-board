@@ -14,6 +14,7 @@ from agent_board.ids import dt_to_iso, iso_to_dt, new_ulid, utc_now, utc_now_iso
 from agent_board.services.auth import record_audit, require_board_role
 from agent_board.services.context import AppServices, AuthContext
 from agent_board.services.idempotency import execute_idempotent
+from agent_board.store import boards as boards_store
 from agent_board.store import delivery as delivery_store
 from agent_board.store import principals as principals_store
 
@@ -256,6 +257,71 @@ def set_dnd(
             expedited = delivery_store.expedite_pending_outbox_for_principal(
                 conn, principal_id=target["id"], now_iso=now_iso
             )
+            target_id = str(target["id"])
+            target_handle_canon = str(target["handle"])
+            if services.event_bus.is_online(target_id):
+                member_boards = boards_store.list_boards_for_principal(
+                    conn,
+                    target_id,
+                    include_archived=False,
+                    is_server_owner=bool(target["is_server_owner"]),
+                )
+                catchup_sse_events: list[dict[str, Any]] = []
+                for b_row in member_boards:
+                    slug = str(b_row["slug"])
+                    if int(b_row["unread_count"]) <= 0:
+                        continue
+                    if not services.event_bus.is_online(target_id, board=slug):
+                        continue
+                    details = delivery_store.get_nudge_unread_details(
+                        conn,
+                        board_id=str(b_row["id"]),
+                        principal_id=target_id,
+                        read_seq=int(b_row["read_seq"]),
+                    )
+                    trigger_seqs = [int(s) for s in details["trigger_seqs"]]
+                    if not trigger_seqs:
+                        continue
+                    is_urgent_catchup = bool(details["urgent"])
+                    catchup_sse_events.append(
+                        {
+                            "principal_id": target_id,
+                            "event_type": "board.activity",
+                            "board": slug,
+                            "payload": {
+                                "event": "board.activity",
+                                "board": slug,
+                                "principal": target_handle_canon,
+                                "latest_seq": max(trigger_seqs),
+                                "unread_for_you": max(1, int(details["unread_count"])),
+                                "types": list(details["types"]),
+                                "mentioned": bool(details["mentioned"]),
+                                "urgent": is_urgent_catchup,
+                                "trigger_seqs": trigger_seqs,
+                                "reason": "dnd_cleared",
+                                "priority": "urgent" if is_urgent_catchup else "normal",
+                                "sent_at": now_iso,
+                                "created_at": now_iso,
+                            },
+                        }
+                    )
+                if catchup_sse_events:
+
+                    def _publish_dnd_catchup(
+                        _events: list[dict[str, Any]] = catchup_sse_events,
+                    ) -> None:
+                        for ev in _events:
+                            pid_ev = str(ev["principal_id"])
+                            b_ev = str(ev["board"])
+                            if services.event_bus.is_online(pid_ev, board=b_ev):
+                                services.event_bus.publish(
+                                    pid_ev,
+                                    str(ev["event_type"]),
+                                    dict(ev["payload"]),
+                                    board=b_ev,
+                                )
+
+                    services.db.after_commit(_publish_dnd_catchup)
         record_audit(
             conn,
             ctx=ctx,
@@ -273,6 +339,65 @@ def set_dnd(
         }
 
 
+def compute_member_wake_mode(
+    conn: sqlite3.Connection,
+    services: AppServices,
+    principal_row: sqlite3.Row,
+    board_slug: str,
+    *,
+    subscriptions: list[sqlite3.Row] | None = None,
+) -> str:
+    """Compute effective wake mode for a principal on a board."""
+    keys = set(principal_row.keys())
+    pid = str(principal_row["principal_id"] if "principal_id" in keys else principal_row["id"])
+    kind = str(principal_row["kind"])
+
+    if services.event_bus.is_online(pid, board=board_slug):
+        return "sse-online"
+
+    if subscriptions is None:
+        all_subs = delivery_store.list_subscriptions_for_principal(conn, pid)
+        covering = [
+            s
+            for s in all_subs
+            if "*" in json.loads(s["boards"]) or board_slug in json.loads(s["boards"])
+        ]
+    else:
+        covering = subscriptions
+
+    if any(bool(s["active"]) for s in covering):
+        return "webhook"
+    if covering:
+        return "webhook-disabled"
+    if kind == "human":
+        return "human-queue"
+    return "poll-only"
+
+
+def empty_delivery_receipt() -> dict[str, Any]:
+    """Return an empty structured delivery wake receipt."""
+    return {
+        "woke": [],
+        "queued_webhook": [],
+        "held_dnd": [],
+        "unwakeable": [],
+        "warnings": [],
+    }
+
+
+def publish_sse_events(services: AppServices, events: list[dict[str, Any]]) -> int:
+    """Publish post-commit metadata events on EventBus. Must be called outside write_tx()."""
+    delivered = 0
+    for ev in events:
+        delivered += services.event_bus.publish(
+            str(ev["principal_id"]),
+            str(ev["event_type"]),
+            dict(ev["payload"]),
+            board=str(ev.get("board", "")),
+        )
+    return delivered
+
+
 def enqueue_outbox_for_message(
     conn: sqlite3.Connection,
     *,
@@ -286,10 +411,116 @@ def enqueue_outbox_for_message(
     is_broadcast: bool = False,
     is_directed: bool = False,
     now_iso: str,
-) -> None:
-    """Enqueue or coalesce outbox nudges inside the caller's write transaction."""
+    services: AppServices | None = None,
+    message_id: str | None = None,
+    thread_id: str | None = None,
+    thread_title: str | None = None,
+    author_handle: str | None = None,
+    explicit_to_ids: set[str] | None = None,
+) -> tuple[int, dict[str, Any], list[dict[str, Any]]]:
+    """Enqueue outbox nudges inside write_tx and return (enqueued_count, delivery_receipt, sse_events)."""
+    if is_directed and not mentioned_principal_ids and not is_broadcast:
+        return 0, empty_delivery_receipt(), []
+
     now_dt = iso_to_dt(now_iso)
     is_urgent = priority == "urgent"
+
+    principal_rows = conn.execute(
+        """
+        SELECT DISTINCT p.id, p.handle, p.kind, p.dnd_until, p.dnd_reason
+        FROM principals p
+        WHERE p.disabled_at IS NULL
+          AND p.kind != 'system'
+          AND (
+              p.is_server_owner = 1
+              OR EXISTS (
+                  SELECT 1 FROM memberships m
+                  WHERE m.board_id = ? AND m.principal_id = p.id
+              )
+          )
+        ORDER BY p.handle
+        """,
+        (board_id,),
+    ).fetchall()
+    principals_by_id: dict[str, sqlite3.Row] = {str(r["id"]): r for r in principal_rows}
+
+    if explicit_to_ids is not None:
+        explicit_targets = {pid for pid in explicit_to_ids if pid != author_id and pid in principals_by_id}
+    elif not is_broadcast:
+        explicit_targets = {pid for pid in mentioned_principal_ids if pid != author_id and pid in principals_by_id}
+    else:
+        explicit_targets = set()
+
+    woke_by_pid: dict[str, dict[str, Any]] = {}
+    webhook_by_pid: dict[str, dict[str, Any]] = {}
+    held_dnd_by_pid: dict[str, dict[str, Any]] = {}
+    unwakeable_by_pid: dict[str, dict[str, Any]] = {}
+    warnings: list[str] = []
+    sse_events: list[dict[str, Any]] = []
+    enqueued_count = 0
+
+    if services is not None:
+        if is_directed and not is_broadcast:
+            sse_candidates = [pid for pid in principals_by_id if pid in mentioned_principal_ids and pid != author_id]
+        else:
+            sse_candidates = [pid for pid in principals_by_id if pid != author_id]
+
+        cursors_by_pid: dict[str, int] = {}
+        if sse_candidates:
+            cursor_rows = conn.execute(
+                "SELECT principal_id, read_seq FROM cursors WHERE board_id = ?",
+                (board_id,),
+            ).fetchall()
+            cursors_by_pid = {str(r["principal_id"]): int(r["read_seq"]) for r in cursor_rows}
+
+        for pid in sse_candidates:
+            p = principals_by_id[pid]
+            handle = str(p["handle"])
+            is_mentioned = pid in mentioned_principal_ids
+            cursor_seq = cursors_by_pid.get(pid, 0)
+            unread_for_you = max(1, seq - cursor_seq)
+            if is_urgent:
+                reason = "urgent"
+            elif is_mentioned or is_broadcast:
+                reason = "to"
+            elif msg_type in ("task", "question", "issue", "decision", "retest_report", "status"):
+                reason = "actionable_type"
+            else:
+                reason = "activity"
+            event_payload = {
+                "event": "board.activity",
+                "board": board_slug,
+                "principal": handle,
+                "latest_seq": seq,
+                "unread_for_you": unread_for_you,
+                "types": [msg_type],
+                "mentioned": bool(is_mentioned or is_broadcast),
+                "urgent": is_urgent,
+                "trigger_seqs": [seq],
+                "reason": reason,
+                "priority": priority,
+                "sent_at": now_iso,
+                "created_at": now_iso,
+            }
+            sse_events.append(
+                {
+                    "principal_id": pid,
+                    "event_type": "board.activity",
+                    "board": board_slug,
+                    "payload": event_payload,
+                }
+            )
+
+            if services.event_bus.has_matching_subscriber(
+                pid, "board.activity", event_payload, board=board_slug
+            ):
+                dnd_until_raw = p["dnd_until"]
+                dnd_active = bool(dnd_until_raw and str(dnd_until_raw) > now_iso)
+                if dnd_active and not is_urgent:
+                    held_dnd_by_pid[pid] = {"handle": handle, "until": str(dnd_until_raw)}
+                else:
+                    woke_by_pid[pid] = {"handle": handle, "via": "sse"}
+
     subs = delivery_store.list_active_subscriptions_for_board(conn, board_id)
     for sub in subs:
         if not subscription_matches_message(
@@ -302,6 +533,13 @@ def enqueue_outbox_for_message(
             is_directed=is_directed,
         ):
             continue
+        pid = str(sub["principal_id"])
+        p = principals_by_id.get(pid)
+        handle = str(p["handle"]) if p is not None else pid
+        dnd_until_raw = sub["principal_dnd_until"] if "principal_dnd_until" in sub.keys() else None
+        dnd_active = bool(dnd_until_raw and str(dnd_until_raw) > now_iso)
+        held_by_dnd = False
+
         if is_urgent:
             next_attempt = now_dt
         else:
@@ -314,11 +552,11 @@ def enqueue_outbox_for_message(
                 reprobe_floor_s = max(int(sub["min_interval_s"]), 300)
                 reprobe_dt = iso_to_dt(sub["updated_at"]) + timedelta(seconds=reprobe_floor_s)
                 next_attempt = max(next_attempt, reprobe_dt)
-            dnd_until_raw = sub["principal_dnd_until"] if "principal_dnd_until" in sub.keys() else None
-            if dnd_until_raw:
+            if dnd_active:
                 dnd_dt = iso_to_dt(str(dnd_until_raw))
                 if dnd_dt > next_attempt:
                     next_attempt = dnd_dt
+                held_by_dnd = True
 
         delivery_store.enqueue_outbox_pending(
             conn,
@@ -330,6 +568,85 @@ def enqueue_outbox_for_message(
             created_at=now_iso,
             urgent=is_urgent,
         )
+        enqueued_count += 1
+
+        if held_by_dnd:
+            held_dnd_by_pid.setdefault(pid, {"handle": handle, "until": str(dnd_until_raw)})
+        elif pid not in woke_by_pid:
+            eff_debounce = 0 if is_urgent else int(sub["debounce_s"])
+            prev = webhook_by_pid.get(pid)
+            if prev is None or eff_debounce < int(prev["debounce_s"]):
+                webhook_by_pid[pid] = {"handle": handle, "debounce_s": eff_debounce}
+
+    unresolved_explicit = [
+        pid
+        for pid in explicit_targets
+        if pid not in woke_by_pid and pid not in webhook_by_pid and pid not in held_dnd_by_pid
+    ]
+    if unresolved_explicit:
+        placeholders = ",".join("?" for _ in unresolved_explicit)
+        sub_rows = conn.execute(
+            f"""
+            SELECT principal_id, boards, active, disabled_reason
+            FROM subscriptions
+            WHERE principal_id IN ({placeholders})
+            """,
+            unresolved_explicit,
+        ).fetchall()
+        disabled_subs_by_pid: dict[str, list[sqlite3.Row]] = {}
+        for sr in sub_rows:
+            s_boards = json.loads(sr["boards"])
+            if ("*" in s_boards or board_slug in s_boards) and not bool(sr["active"]):
+                disabled_subs_by_pid.setdefault(str(sr["principal_id"]), []).append(sr)
+
+        for pid in sorted(unresolved_explicit, key=lambda x: str(principals_by_id[x]["handle"])):
+            p = principals_by_id[pid]
+            handle = str(p["handle"])
+            kind = str(p["kind"])
+            disabled_subs = disabled_subs_by_pid.get(pid, [])
+            if disabled_subs:
+                reason_detail = str(disabled_subs[0]["disabled_reason"] or "disabled")
+                hint = (
+                    f"Webhook for @{handle} is disabled ({reason_detail}); "
+                    "re-enable the subscription or have them connect via SSE."
+                )
+                unwakeable_by_pid[pid] = {
+                    "handle": handle,
+                    "kind": kind,
+                    "reason": "webhook_disabled",
+                    "hint": hint,
+                }
+                warnings.append(f"@{handle} will not wake: webhook disabled ({reason_detail}).")
+            elif kind == "human":
+                hint = "Use request_approval (A-n) for human decisions."
+                unwakeable_by_pid[pid] = {
+                    "handle": handle,
+                    "kind": "human",
+                    "reason": "human_no_wake",
+                    "hint": hint,
+                }
+                warnings.append(f"@{handle} is a human with no live wake channel. {hint}")
+            else:
+                hint = (
+                    f"@{handle} has no active SSE stream or webhook; "
+                    "they will see this on their next inbox poll."
+                )
+                unwakeable_by_pid[pid] = {
+                    "handle": handle,
+                    "kind": kind,
+                    "reason": "poll_only",
+                    "hint": hint,
+                }
+                warnings.append(f"@{handle} is poll-only (no active SSE stream or webhook).")
+
+    receipt = {
+        "woke": sorted(woke_by_pid.values(), key=lambda x: x["handle"]),
+        "queued_webhook": sorted(webhook_by_pid.values(), key=lambda x: x["handle"]),
+        "held_dnd": sorted(held_dnd_by_pid.values(), key=lambda x: x["handle"]),
+        "unwakeable": sorted(unwakeable_by_pid.values(), key=lambda x: x["handle"]),
+        "warnings": warnings,
+    }
+    return enqueued_count, receipt, sse_events
 
 
 def normalize_auth_header(raw: str | None) -> str | None:

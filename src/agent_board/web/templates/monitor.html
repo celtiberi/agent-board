@@ -249,6 +249,8 @@
               {% set wm = row.webhook.mode %}
               {% if wm == 'active' %}
                 <span class="badge badge-ok">ACTIVE ({{ row.webhook.active_count }})</span>
+              {% elif wm == 'sse_online' %}
+                <span class="badge badge-ok">SSE ONLINE</span>
               {% elif wm == 'failing' %}
                 <span class="badge badge-failing">FAILING ({{ row.webhook.failure_count }})</span>
               {% elif wm == 'disabled' %}
@@ -801,6 +803,7 @@
       var wh = r.webhook;
       var wm = wh.mode;
       if (wm === "active") tdWh.appendChild(el("span", "badge badge-ok", "ACTIVE (" + wh.active_count + ")"));
+      else if (wm === "sse_online") tdWh.appendChild(el("span", "badge badge-ok", "SSE ONLINE"));
       else if (wm === "failing") tdWh.appendChild(el("span", "badge badge-failing", "FAILING (" + wh.failure_count + ")"));
       else if (wm === "disabled") tdWh.appendChild(el("span", "badge badge-disabled", "DISABLED (" + wh.disabled_count + ")"));
       else if (wm === "human") tdWh.appendChild(el("span", "badge badge-human", "human/web"));

@@ -199,16 +199,19 @@ def inbox(
     if direct:
         typer.echo(f"Direct unread ({len(direct)}):")
         for m in direct:
+            bslug = m.get("board_slug") or m.get("board") or ""
             trunc = f" [truncated {m['body_bytes']}B]" if m.get("truncated") else ""
-            typer.echo(f"  [{m['board']}] {_format_message_line(m)}{trunc}")
+            typer.echo(f"  [{bslug}] {_format_message_line(m)}{trunc}")
     if include_cc and data.get("cc"):
         typer.echo(f"CC unread ({len(data['cc'])}):")
         for m in data["cc"]:
-            typer.echo(f"  [{m['board']}] {_format_message_line(m)}")
+            bslug = m.get("board_slug") or m.get("board") or ""
+            typer.echo(f"  [{bslug}] {_format_message_line(m)}")
     if include_fyi and data.get("fyi"):
         typer.echo(f"FYI unread ({len(data['fyi'])}):")
         for m in data["fyi"]:
-            typer.echo(f"  [{m['board']}] {_format_message_line(m)}")
+            bslug = m.get("board_slug") or m.get("board") or ""
+            typer.echo(f"  [{bslug}] {_format_message_line(m)}")
     if not approvals and not direct and not (include_cc and data.get("cc")) and not (include_fyi and data.get("fyi")):
         typer.echo("Inbox clear.")
     for slug, cinfo in sorted((data.get("counts_by_board") or {}).items()):
@@ -228,6 +231,71 @@ def boards() -> None:
         typer.echo(
             f"{b['slug']:18} role={b['role'] or '-':8} unread={b['unread_count']} "
             f"issues={b['open_issues_count']} — {b['name']}"
+        )
+
+
+@client_app.command()
+def members(
+    slug: str = typer.Argument(...),
+    json_out: bool = typer.Option(False, "--json", help="Print full JSON member list."),
+) -> None:
+    """List board members with read cursors, last_seen_at, wake_mode, and non-secret webhook status."""
+    with _client() as c:
+        data = _check_resp(c.get(f"/boards/{slug}/members"))
+    if json_out:
+        typer.echo(json.dumps(data, indent=2))
+        return
+    latest = data.get("latest_seq", 0)
+    typer.echo(f"Board {data['board']} (latest_seq=#{latest}):")
+    for m in data.get("members") or []:
+        ob = m.get("last_outbox") or {}
+        ob_str = f" outbox={ob['status']}(#{ob['latest_seq']})" if ob.get("status") else ""
+        seen = m.get("last_seen_at") or "never"
+        typer.echo(
+            f"  @{m['handle']:18} wake={m.get('wake_mode', '-'):16} "
+            f"read=#{m.get('read_seq', 0):<5} last_seen={seen}{ob_str}"
+        )
+
+
+@client_app.command()
+def delivery(
+    slug: str = typer.Argument(...),
+    message_ref: str = typer.Argument(..., help="Message ULID, seq number (e.g. 5245), or #5245."),
+    json_out: bool = typer.Option(False, "--json", help="Print full JSON delivery payload."),
+) -> None:
+    """Inspect non-secret recipient read cursor, activity, and webhook outbox status for a message."""
+    from urllib.parse import quote
+
+    with _client() as c:
+        data = _check_resp(c.get(f"/boards/{slug}/messages/{quote(message_ref, safe='')}/delivery"))
+    if json_out:
+        typer.echo(json.dumps(data, indent=2))
+        return
+    typer.echo(
+        f"[{data['board']}] #{data['seq']} ({data['message_id']}) by @{data['author_handle']} "
+        f"at {data['created_at']}:"
+    )
+    recs = data.get("recipients") or []
+    if not recs:
+        typer.echo("  (no recipients)")
+        return
+    for r in recs:
+        ob = r.get("outbox")
+        if ob is not None:
+            sent_part = f" sent={ob['sent_at']}" if ob.get("sent_at") else ""
+            cov = "" if ob.get("covers_message") else " (older)"
+            ob_str = f"outbox={ob['status']}(#{ob['latest_seq']}{cov}, attempts={ob['attempt']}{sent_part})"
+        else:
+            ob_str = "outbox=none"
+        read_str = f"READ(#{r['read_seq']})" if r.get("read") else f"unread(cursor=#{r['read_seq']})"
+        seen_str = (
+            f"seen_since_post=yes({r['last_seen_at']})"
+            if r.get("seen_since_post")
+            else f"seen_since_post=no(last_seen={r.get('last_seen_at') or 'never'})"
+        )
+        typer.echo(
+            f"  @{r['handle']:18} [{r['envelope']}] wake={r['wake_mode']:11} "
+            f"{read_str} · {seen_str} · {ob_str}"
         )
 
 

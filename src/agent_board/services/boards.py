@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from typing import Any
 
@@ -240,72 +241,132 @@ def get_board(services: AppServices, ctx: AuthContext, *, board_slug: str) -> di
     return board_row_to_dict(row, ctx)
 
 
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+
+def _sanitize_disabled_reason(text: str) -> str:
+    return _URL_RE.sub("[redacted-url]", text).strip()
+
+
 def list_board_members(services: AppServices, ctx: AuthContext, *, board_slug: str) -> dict[str, Any]:
-    """Return board memberships with read cursors and non-secret webhook health for board members."""
-    rconn = services.db.read_conn()
-    board, _ = require_board_role(rconn, ctx, board_slug, "readonly", allow_archived=True)
-    latest_seq = int(board["next_seq"]) - 1
-    member_rows = boards_store.list_memberships_for_board(rconn, board["id"])
-    cursor_rows = delivery_store.list_cursors_for_board(rconn, board["id"])
-    sub_rows = delivery_store.list_subscriptions_for_board_members(rconn, board["id"])
+    """Return board memberships with read cursors, last_seen_at, and non-secret webhook/outbox health."""
+    with services.db.read_snapshot() as rconn:
+        board, _ = require_board_role(rconn, ctx, board_slug, "readonly", allow_archived=True)
+        latest_seq = int(board["next_seq"]) - 1
+        member_rows = boards_store.list_memberships_for_board(rconn, board["id"])
+        cursor_rows = delivery_store.list_cursors_for_board(rconn, board["id"])
+        sub_rows = delivery_store.list_subscriptions_for_board_members(rconn, board["id"])
+        tok_rows = rconn.execute(
+            """
+            SELECT principal_id, MAX(last_used_at) AS last_used_at
+            FROM tokens
+            WHERE revoked_at IS NULL AND last_used_at IS NOT NULL
+            GROUP BY principal_id
+            """
+        ).fetchall()
+        outbox_rows = rconn.execute(
+            """
+            SELECT o.latest_seq, o.status, o.sent_at, o.attempt, s.principal_id
+            FROM outbox o
+            JOIN subscriptions s ON s.id = o.subscription_id
+            WHERE o.board_id = ?
+            ORDER BY o.created_at DESC, o.rowid DESC
+            """,
+            (board["id"],),
+        ).fetchall()
 
-    cursors_by_pid = {str(c["principal_id"]): c for c in cursor_rows}
-    subs_by_pid: dict[str, list[sqlite3.Row]] = {}
-    for s in sub_rows:
-        sub_boards = json.loads(s["boards"])
-        if "*" in sub_boards or board["slug"] in sub_boards:
-            subs_by_pid.setdefault(str(s["principal_id"]), []).append(s)
+        latest_outbox_by_pid: dict[str, sqlite3.Row] = {}
+        for ob in outbox_rows:
+            pid = str(ob["principal_id"])
+            if pid not in latest_outbox_by_pid:
+                latest_outbox_by_pid[pid] = ob
+        subs_by_pid: dict[str, list[sqlite3.Row]] = {}
+        for s in sub_rows:
+            sub_boards = json.loads(s["boards"])
+            if "*" in sub_boards or board["slug"] in sub_boards:
+                subs_by_pid.setdefault(str(s["principal_id"]), []).append(s)
 
-    members: list[dict[str, Any]] = []
-    now_iso = utc_now_iso()
-    for m in member_rows:
-        m_keys = set(m.keys())
-        pid = str(m["principal_id"])
-        cursor = cursors_by_pid.get(pid)
-        p_subs = subs_by_pid.get(pid, [])
-        raw_tags = m["tags"] if "tags" in m_keys else None
-        tags = json.loads(raw_tags) if isinstance(raw_tags, str) and raw_tags else []
-        dnd_until = m["dnd_until"] if "dnd_until" in m_keys else None
-        dnd_reason = m["dnd_reason"] if "dnd_reason" in m_keys else None
-        dnd_active = bool(dnd_until and str(dnd_until) > now_iso)
-        role_override = m["role_override"] if "role_override" in m_keys else None
-        base_summary = str(m["role_summary"] or "") if "role_summary" in m_keys else ""
-        effective_summary = (
-            str(role_override).strip()
-            if (role_override is not None and str(role_override).strip())
-            else base_summary
-        )
-        wake_mode = compute_member_wake_mode(rconn, services, m, board["slug"], subscriptions=p_subs)
-        members.append(
-            {
-                "handle": m["handle"],
-                "display_name": m["display_name"],
-                "kind": m["kind"],
-                "role": m["role"],
-                "tags": tags,
-                "role_summary": effective_summary,
-                "role_override": role_override,
-                "wake_mode": wake_mode,
-                "disabled": m["disabled_at"] is not None,
-                "dnd": {
-                    "active": dnd_active,
-                    "until": str(dnd_until) if dnd_active else None,
-                    "reason": str(dnd_reason) if dnd_active and dnd_reason else None,
-                },
-                "read_seq": int(cursor["read_seq"]) if cursor else 0,
-                "cursor_updated_at": cursor["updated_at"] if cursor else None,
-                "webhook": {
-                    "subscription_count": len(p_subs),
-                    "active_count": sum(1 for s in p_subs if bool(s["active"])),
-                    "disabled_count": sum(1 for s in p_subs if not bool(s["active"])),
-                    "failure_count": sum(int(s["failure_count"] or 0) for s in p_subs),
-                    "disabled_reasons": sorted(
-                        {str(s["disabled_reason"]) for s in p_subs if not bool(s["active"]) and s["disabled_reason"]}
+        cursors_by_pid = {str(c["principal_id"]): c for c in cursor_rows}
+        token_seen_by_pid = {str(t["principal_id"]): str(t["last_used_at"]) for t in tok_rows if t["last_used_at"]}
+
+        members: list[dict[str, Any]] = []
+        now_iso = utc_now_iso()
+        for m in member_rows:
+            m_keys = set(m.keys())
+            pid = str(m["principal_id"])
+            cursor = cursors_by_pid.get(pid)
+            p_subs = subs_by_pid.get(pid, [])
+            raw_tags = m["tags"] if "tags" in m_keys else None
+            tags = json.loads(raw_tags) if isinstance(raw_tags, str) and raw_tags else []
+            dnd_until = m["dnd_until"] if "dnd_until" in m_keys else None
+            dnd_reason = m["dnd_reason"] if "dnd_reason" in m_keys else None
+            dnd_active = bool(dnd_until and str(dnd_until) > now_iso)
+            role_override = m["role_override"] if "role_override" in m_keys else None
+            base_summary = str(m["role_summary"] or "") if "role_summary" in m_keys else ""
+            effective_summary = (
+                str(role_override).strip()
+                if (role_override is not None and str(role_override).strip())
+                else base_summary
+            )
+            wake_mode = compute_member_wake_mode(rconn, services, m, board["slug"], subscriptions=p_subs)
+            sse_pres = (
+                services.event_bus.get_presence(pid, board=board["slug"])
+                if services.event_bus is not None
+                else {"online": False, "last_seen_at": None}
+            )
+            cursor_updated_at = str(cursor["updated_at"]) if (cursor is not None and cursor["updated_at"]) else None
+            seen_candidates = [
+                ts for ts in (token_seen_by_pid.get(pid), sse_pres.get("last_seen_at"), cursor_updated_at) if ts
+            ]
+            last_seen_at = max(seen_candidates) if seen_candidates else None
+            latest_ob = latest_outbox_by_pid.get(pid)
+            members.append(
+                {
+                    "handle": m["handle"],
+                    "display_name": m["display_name"],
+                    "kind": m["kind"],
+                    "role": m["role"],
+                    "tags": tags,
+                    "role_summary": effective_summary,
+                    "role_override": role_override,
+                    "wake_mode": wake_mode,
+                    "sse_online": bool(sse_pres.get("online")),
+                    "disabled": m["disabled_at"] is not None,
+                    "dnd": {
+                        "active": dnd_active,
+                        "until": str(dnd_until) if dnd_active else None,
+                        "reason": str(dnd_reason) if dnd_active and dnd_reason else None,
+                    },
+                    "read_seq": int(cursor["read_seq"]) if cursor else 0,
+                    "cursor_updated_at": cursor_updated_at,
+                    "last_seen_at": last_seen_at,
+                    "last_outbox": (
+                        {
+                            "status": str(latest_ob["status"]),
+                            "latest_seq": int(latest_ob["latest_seq"]),
+                            "sent_at": str(latest_ob["sent_at"]) if latest_ob["sent_at"] else None,
+                        }
+                        if latest_ob is not None
+                        else None
                     ),
-                    "last_sent_at": max((str(s["last_sent_at"]) for s in p_subs if s["last_sent_at"]), default=None),
-                },
-            }
-        )
+                    "webhook": {
+                        "subscription_count": len(p_subs),
+                        "active_count": sum(1 for s in p_subs if bool(s["active"])),
+                        "disabled_count": sum(1 for s in p_subs if not bool(s["active"])),
+                        "failure_count": sum(int(s["failure_count"] or 0) for s in p_subs),
+                        "disabled_reasons": sorted(
+                            {
+                                _sanitize_disabled_reason(str(s["disabled_reason"]))
+                                for s in p_subs
+                                if not bool(s["active"]) and s["disabled_reason"]
+                            }
+                        ),
+                        "last_sent_at": max(
+                            (str(s["last_sent_at"]) for s in p_subs if s["last_sent_at"]), default=None
+                        ),
+                    },
+                }
+            )
     return {
         "board": board["slug"],
         "latest_seq": latest_seq,

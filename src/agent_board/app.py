@@ -146,6 +146,7 @@ def create_app(
                 "boards": "/api/v1/boards",
                 "board_brief": "/api/v1/boards/{slug}/brief",
                 "board_messages": "/api/v1/boards/{slug}/messages",
+                "message_delivery": "/api/v1/boards/{slug}/messages/{message_ref}/delivery",
                 "board_cursor": "/api/v1/boards/{slug}/cursor",
                 "board_members": "/api/v1/boards/{slug}/members",
                 "board_member": "/api/v1/boards/{slug}/members/{handle}",

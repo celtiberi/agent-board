@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Header, Query
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
+from agent_board.errors import NotFoundError, ValidationError
 from agent_board.http.deps import get_services, require_api_read, require_api_write
 from agent_board.http.models import (
     AckRequest,
@@ -17,6 +19,7 @@ from agent_board.http.models import (
     SetThreadHandoffRequest,
     UpdateBoardRequest,
 )
+from agent_board.services import auth as auth_svc
 from agent_board.services import boards as boards_svc
 from agent_board.services import brief as brief_svc
 from agent_board.services import delivery as delivery_svc
@@ -24,9 +27,47 @@ from agent_board.services import messages as messages_svc
 from agent_board.services import search as search_svc
 from agent_board.services import timers as timers_svc
 from agent_board.services.context import AppServices, AuthContext
+from agent_board.store import boards as boards_store
 from agent_board.store import principals as principals_store
 
 router = APIRouter()
+
+
+class UpdateThreadStateRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    state: str
+    owner_handle: str | None = Field(default=None, validation_alias=AliasChoices("owner_handle", "owner"))
+    blocked_reason: str | None = None
+    force: bool = False
+
+
+class UpdateMyProfileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    handle: str | None = None
+    role_summary: str
+
+
+class UpdateBoardMemberRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role_override: str | None = None
+    role_summary: str | None = None
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    clean_target = etag.strip().removeprefix("W/").strip().strip('"')
+    for raw_part in if_none_match.split(","):
+        part = raw_part.strip()
+        if part == "*":
+            return True
+        clean_part = part.removeprefix("W/").strip().strip('"')
+        if clean_part and clean_part == clean_target:
+            return True
+    return False
 
 
 @router.get("/me")
@@ -37,6 +78,9 @@ def get_me(
     boards = boards_svc.list_boards(services, ctx)
     row = principals_store.get_principal_by_id(services.db.read_conn(), ctx.principal_id)
     dnd = delivery_svc.format_dnd_status(row) if row is not None else {"active": False, "until": None, "reason": None}
+    role_summary = (
+        str(row["role_summary"] or "") if row is not None and "role_summary" in row.keys() else ""
+    )
     return {
         "principal": {
             "id": ctx.principal_id,
@@ -44,6 +88,7 @@ def get_me(
             "kind": ctx.kind,
             "display_name": ctx.display_name,
             "is_server_owner": ctx.is_server_owner,
+            "role_summary": role_summary,
             "dnd": dnd,
         },
         "auth_kind": ctx.auth_kind,
@@ -52,6 +97,20 @@ def get_me(
         "max_role": ctx.max_role,
         "boards": boards,
     }
+
+
+@router.patch("/me/profile")
+def update_my_profile(
+    body: UpdateMyProfileRequest,
+    ctx: AuthContext = Depends(require_api_write),
+    services: AppServices = Depends(get_services),
+) -> dict[str, Any]:
+    return auth_svc.set_principal_role_summary(
+        services,
+        ctx,
+        handle=body.handle or ctx.handle,
+        role_summary=body.role_summary,
+    )
 
 
 @router.post("/me/dnd")
@@ -130,13 +189,22 @@ def update_board(
 def get_brief(
     slug: str,
     format: str = Query(default="markdown"),
+    view: str = Query(default="compact"),
+    if_none_match: str | None = Header(default=None, alias="If-None-Match"),
     ctx: AuthContext = Depends(require_api_read),
     services: AppServices = Depends(get_services),
 ) -> Any:
-    data = brief_svc.get_brief(services, ctx, board_slug=slug)
+    data = brief_svc.get_brief(services, ctx, board_slug=slug, view=view)
+    etag = str(data["etag"])
+    if _etag_matches(if_none_match, etag):
+        return Response(status_code=304, headers={"ETag": etag})
     if format == "json":
-        return data
-    return PlainTextResponse(data["markdown"], media_type="text/markdown; charset=utf-8")
+        return JSONResponse(content=data, headers={"ETag": etag})
+    return PlainTextResponse(
+        data["markdown"],
+        media_type="text/markdown; charset=utf-8",
+        headers={"ETag": etag},
+    )
 
 
 @router.get("/boards/{slug}/members")
@@ -146,6 +214,55 @@ def list_board_members(
     services: AppServices = Depends(get_services),
 ) -> dict[str, Any]:
     return boards_svc.list_board_members(services, ctx, board_slug=slug)
+
+
+@router.patch("/boards/{slug}/members/{handle}")
+def update_board_member(
+    slug: str,
+    handle: str,
+    body: UpdateBoardMemberRequest,
+    ctx: AuthContext = Depends(require_api_write),
+    services: AppServices = Depends(get_services),
+) -> dict[str, Any]:
+    fields = body.model_fields_set
+    if "role_override" not in fields and "role_summary" not in fields:
+        raise ValidationError("Provide role_override or role_summary")
+    clean_handle = handle.strip().lstrip("@").lower()
+    if not clean_handle or clean_handle == "system":
+        raise ValidationError("Invalid member handle")
+    if "role_summary" in fields and body.role_summary is None and "role_override" not in fields:
+        raise ValidationError("Provide role_override or role_summary")
+
+    with services.db.write_tx() as conn:
+        min_role = "agent" if clean_handle == ctx.handle else "owner"
+        board, _ = auth_svc.require_board_role(conn, ctx, slug, min_role)
+        principal = principals_store.get_principal_by_handle(conn, clean_handle)
+        if principal is None or principal["kind"] == "system" or principal["disabled_at"] is not None:
+            raise NotFoundError(f"Principal '{clean_handle}' not found")
+        membership = boards_store.get_membership(conn, board["id"], principal["id"])
+        if membership is None:
+            raise NotFoundError(f"Principal '{clean_handle}' is not a member of board '{board['slug']}'")
+
+        result: dict[str, Any] = {"board": board["slug"], "handle": principal["handle"]}
+        if "role_summary" in fields and body.role_summary is not None:
+            updated_principal = auth_svc.set_principal_role_summary(
+                services,
+                ctx,
+                handle=principal["handle"],
+                role_summary=body.role_summary,
+            )
+            result["principal_role_summary"] = updated_principal["role_summary"]
+            result["role_summary"] = updated_principal["role_summary"]
+        if "role_override" in fields:
+            override_res = boards_svc.set_member_role_override(
+                services,
+                ctx,
+                board_slug=board["slug"],
+                handle=principal["handle"],
+                role_override=body.role_override,
+            )
+            result.update(override_res)
+        return result
 
 
 @router.get("/boards/{slug}/cursor")
@@ -194,6 +311,26 @@ def get_thread(
     services: AppServices = Depends(get_services),
 ) -> dict[str, Any]:
     return messages_svc.get_thread_snapshot(services, ctx, board_slug=slug, thread_id=thread_id, since_seq=since_seq)
+
+
+@router.patch("/boards/{slug}/threads/{thread_id}")
+def update_thread_state(
+    slug: str,
+    thread_id: str,
+    body: UpdateThreadStateRequest,
+    ctx: AuthContext = Depends(require_api_write),
+    services: AppServices = Depends(get_services),
+) -> dict[str, Any]:
+    return boards_svc.update_thread_state(
+        services,
+        ctx,
+        board_slug=slug,
+        thread_id=thread_id,
+        state=body.state,
+        owner_handle=body.owner_handle,
+        blocked_reason=body.blocked_reason,
+        force=body.force,
+    )
 
 
 @router.post("/boards/{slug}/threads/{thread_id}/close")

@@ -15,14 +15,13 @@ from agent_board.admin_bot import (
     AdminBotConfig,
     AdminBotProcessor,
     OllamaIntentParser,
-    _make_webhook_handler,
-    _ReusableHTTPServer,
+    _consume_sse_stream,
     load_admin_bot_config,
     parse_deterministic_commands,
+    run_admin_bot,
     run_once,
 )
 from agent_board.app import create_app
-from agent_board.nudger.signing import sign_nudge
 from agent_board.services import boards as boards_svc
 from agent_board.services import delivery as delivery_svc
 from agent_board.services import messages as messages_svc
@@ -63,8 +62,7 @@ def _setup_bot(env: Any, tmp_path: Path, *, ollama: OllamaIntentParser | None = 
     cfg_path = tmp_path / "bot.toml"
     cfg_path.write_text(
         f'board_url = "http://test"\nboard_token = "{bot_tok}"\nhandle = "board-admin"\n'
-        'webhook_bind = "127.0.0.1:0"\nwebhook_bearer = "wb_secret"\n'
-        'webhook_hmac_secret = "wh_hmac"\nollama_url = ""\nallowed_tags = ["dev"]\n',
+        'ollama_url = ""\nallowed_tags = ["dev"]\n',
         encoding="utf-8",
     )
     cfg = load_admin_bot_config(cfg_path)
@@ -291,7 +289,7 @@ def test_admin_bot_enforces_trusted_vs_standard_caller_boundaries(env, tmp_path:
     assert not any(b["slug"] == "bob-proj" for b in bot_client.list_boards())
 
 
-def test_admin_bot_ollama_fallback_and_webhook_server(env, tmp_path: Path) -> None:
+def test_admin_bot_ollama_fallback_and_outbound_sse_listener(env, tmp_path: Path) -> None:
     seen_ollama_bodies: list[dict[str, Any]] = []
 
     def _ollama_handler(request: httpx.Request) -> httpx.Response:
@@ -317,69 +315,137 @@ def test_admin_bot_ollama_fallback_and_webhook_server(env, tmp_path: Path) -> No
         return httpx.Response(404)
 
     ollama = OllamaIntentParser("http://ollama.test", "gemma4:12b", transport=httpx.MockTransport(_ollama_handler))
-    _, cfg, _, bot_client, _ = _setup_bot(env, tmp_path, ollama=ollama)
-
-    messages_svc.post_message(
-        env.services,
-        env.owner_ctx,
-        board_slug="alpha",
-        msg_type="question",
-        body_md="@board-admin hey, could you tell me who is currently a member of alpha?",
-    )
-    assert run_once(cfg, board_client=bot_client, ollama_parser=ollama) == 1
-    assert len(seen_ollama_bodies) == 1
-    assert seen_ollama_bodies[0]["think"] is False
-    assert seen_ollama_bodies[0]["format"]["type"] == "object"
-    msgs = bot_client.read_messages("alpha", since_seq=0)["messages"]
-    assert any("**Members on `alpha`**" in m["body_md"] for m in msgs if m["author_handle"] == "board-admin")
-
-    # Webhook server verifies /healthz, auth, HMAC signature, and enqueues board slug.
-    work_q: queue.Queue[str | None] = queue.Queue()
-    handler_cls = _make_webhook_handler(cfg, ollama, work_q)
-    server = _ReusableHTTPServer(("127.0.0.1", 0), handler_cls)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
     try:
-        base = f"http://127.0.0.1:{port}"
-        health = httpx.get(f"{base}/healthz")
-        assert health.status_code == 200
-        assert health.json()["ollama_ok"] is True
+        _, cfg, _, bot_client, _ = _setup_bot(env, tmp_path, ollama=ollama)
 
-        raw = json.dumps({"board": "ops", "latest_seq": 4}).encode("utf-8")
-        ts = int(time.time())
-        sig = sign_nudge("wh_hmac", ts, raw)
+        messages_svc.post_message(
+            env.services,
+            env.owner_ctx,
+            board_slug="alpha",
+            msg_type="question",
+            body_md="@board-admin hey, could you tell me who is currently a member of alpha?",
+        )
+        assert run_once(cfg, board_client=bot_client, ollama_parser=ollama) == 1
+        assert len(seen_ollama_bodies) == 1
+        assert seen_ollama_bodies[0]["think"] is False
+        assert seen_ollama_bodies[0]["format"]["type"] == "object"
+        msgs = bot_client.read_messages("alpha", since_seq=0)["messages"]
+        assert any("**Members on `alpha`**" in m["body_md"] for m in msgs if m["author_handle"] == "board-admin")
 
-        assert (
-            httpx.post(
-                f"{base}/webhook",
-                content=raw,
-                headers={"Authorization": "Bearer wrong", "X-Board-Timestamp": str(ts), "X-Board-Signature": sig},
-            ).status_code
-            == 401
-        )
-        assert (
-            httpx.post(
-                f"{base}/webhook",
-                content=raw,
-                headers={
-                    "Authorization": "Bearer wb_secret",
-                    "X-Board-Timestamp": str(ts),
-                    "X-Board-Signature": "sha256=bad",
-                },
-            ).status_code
-            == 401
-        )
-        ok = httpx.post(
-            f"{base}/webhook",
-            content=raw,
-            headers={"Authorization": "Bearer wb_secret", "X-Board-Timestamp": str(ts), "X-Board-Signature": sig},
-        )
-        assert ok.status_code == 200
+        # Outbound SSE listener connects with Bearer auth, mentions_only=true, tracks Last-Event-ID, and wakes worker.
+        seen_sse_reqs: list[httpx.Request] = []
+        work_q: queue.Queue[str | None] = queue.Queue()
+        stop_ev = threading.Event()
+
+        def _sse_handler(request: httpx.Request) -> httpx.Response:
+            seen_sse_reqs.append(request)
+            assert request.url.path == "/api/v1/stream"
+            assert request.headers["Authorization"] == f"Bearer {cfg.board_token}"
+            assert request.url.params["boards"] == "*"
+            assert request.url.params["mentions_only"] == "true"
+            assert request.url.params["client"] == "admin-bot/0.8"
+            if len(seen_sse_reqs) == 1:
+                body = (
+                    'event: stream.connected\ndata: {"principal":"board-admin","event_id":4}\n\n'
+                    'event: board.catchup\nid: boot1:5\ndata: {"board":"ops","latest_seq":2,"unread_for_you":1}\n\n'
+                )
+            elif len(seen_sse_reqs) == 2:
+                # Reconnect where stream drops after stream.connected (no `id:`) must keep boot1:5 intact!
+                body = 'event: stream.connected\ndata: {"principal":"board-admin","event_id":5}\n\n'
+            else:
+                body = (
+                    'event: stream.connected\ndata: {"principal":"board-admin","event_id":5}\n\n'
+                    'event: board.activity\nid: boot1:6\n'
+                    'data: {"board":"alpha","latest_seq":9,"unread_for_you":1,"event_id":6}\n\n'
+                )
+            return httpx.Response(200, text=body, headers={"Content-Type": "text/event-stream"})
+
+        sse_transport = httpx.MockTransport(_sse_handler)
+        ev_id1, ok1 = _consume_sse_stream(cfg, work_q, stop_ev, transport=sse_transport)
+        assert ok1 is True
+        assert ev_id1 == "boot1:5"
         assert work_q.get(timeout=2.0) == "ops"
+
+        ev_id_mid, ok_mid = _consume_sse_stream(cfg, work_q, stop_ev, last_event_id=ev_id1, transport=sse_transport)
+        assert ok_mid is True
+        assert ev_id_mid == "boot1:5"
+
+        ev_id2, ok2 = _consume_sse_stream(cfg, work_q, stop_ev, last_event_id=ev_id_mid, transport=sse_transport)
+        assert ok2 is True
+        assert ev_id2 == "boot1:6"
+        assert work_q.get(timeout=2.0) == "alpha"
+        assert seen_sse_reqs[1].headers["Last-Event-ID"] == "boot1:5"
+        assert seen_sse_reqs[2].headers["Last-Event-ID"] == "boot1:5"
+
+        # Stop-before-connect race: setting stop_event during on_client_ready avoids opening a stream.
+        race_calls = {"count": 0}
+        race_stop = threading.Event()
+
+        def _race_transport(_r: httpx.Request) -> httpx.Response:
+            race_calls["count"] += 1
+            return httpx.Response(200)
+
+        _consume_sse_stream(
+            cfg,
+            work_q,
+            race_stop,
+            last_event_id="boot1:6",
+            transport=httpx.MockTransport(_race_transport),
+            on_client_ready=lambda c: race_stop.set() if c is not None else None,
+        )
+        assert race_calls["count"] == 0
+
+        # End-to-end run_admin_bot wakes deterministically via SSE (without waiting for 120s poll_interval_s).
+        messages_svc.post_message(
+            env.services,
+            env.owner_ctx,
+            board_slug="alpha",
+            msg_type="question",
+            body_md="@board-admin status",
+        )
+        run_stop = threading.Event()
+        pushed_once = {"done": False}
+
+        def _live_sse_handler(request: httpx.Request) -> httpx.Response:
+            if not pushed_once["done"]:
+                pushed_once["done"] = True
+                body = (
+                    'event: stream.connected\ndata: {"principal":"board-admin","event_id":1}\n\n'
+                    'event: board.activity\nid: boot1:2\ndata: {"board":"alpha","latest_seq":99,"unread_for_you":1}\n\n'
+                )
+                return httpx.Response(200, text=body, headers={"Content-Type": "text/event-stream"})
+            run_stop.wait(0.2)
+            return httpx.Response(200, text=": keepalive\n\n", headers={"Content-Type": "text/event-stream"})
+
+        t = threading.Thread(
+            target=run_admin_bot,
+            kwargs={
+                "config": cfg,
+                "stop_event": run_stop,
+                "board_client": bot_client,
+                "ollama_parser": ollama,
+                "sse_transport": httpx.MockTransport(_live_sse_handler),
+                "backoff_base_s": 0.02,
+                "backoff_max_s": 0.05,
+            },
+            daemon=True,
+        )
+        t.start()
+        try:
+            deadline = time.monotonic() + 3.0
+            found_status = False
+            while time.monotonic() < deadline:
+                cur_msgs = bot_client.read_messages("alpha", since_seq=0)["messages"]
+                if any("**Server Status**" in m["body_md"] for m in cur_msgs if m["author_handle"] == "board-admin"):
+                    found_status = True
+                    break
+                time.sleep(0.05)
+            assert found_status is True
+        finally:
+            run_stop.set()
+            t.join(timeout=3.0)
+            assert not t.is_alive()
     finally:
-        server.shutdown()
-        server.server_close()
         ollama.close()
 
 

@@ -1,0 +1,324 @@
+{% extends "base.html" %}
+{% block title %}Approvals — Agent Board{% endblock %}
+{% block content %}
+<style>
+  .approvals-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    margin-bottom: 0.75rem;
+  }
+  .approvals-header h1 {
+    margin: 0;
+    font-size: 1.45rem;
+  }
+  .approvals-board-filter {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    margin: 0;
+  }
+  .approvals-board-filter select {
+    width: auto;
+    min-width: 150px;
+    padding: 0.35rem 0.55rem;
+    font-size: 0.9rem;
+  }
+  .approval-card {
+    border-left: 4px solid var(--primary);
+  }
+  .approval-card.is-urgent {
+    border-left-color: var(--danger);
+  }
+  .approval-card.is-resolved {
+    border-left-color: #16a34a;
+  }
+  .approval-card.is-cancelled {
+    border-left-color: #94a3b8;
+  }
+  .approval-card.is-expired {
+    border-left-color: #d97706;
+  }
+  .approval-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.4rem;
+    margin-bottom: 0.4rem;
+  }
+  .approval-badges {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35rem;
+  }
+  .approval-ref {
+    font-weight: 700;
+    font-size: 0.92rem;
+    color: var(--text);
+  }
+  .approval-title {
+    margin: 0.25rem 0 0.35rem;
+    font-size: 1.12rem;
+    line-height: 1.3;
+  }
+  .approval-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem 0.8rem;
+    margin-bottom: 0.65rem;
+  }
+  .approval-summary {
+    background: #f8fafc;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 0.65rem 0.8rem;
+    margin-bottom: 0.7rem;
+  }
+  .approval-summary > :first-child {
+    margin-top: 0;
+  }
+  .approval-summary > :last-child {
+    margin-bottom: 0;
+  }
+  .context-refs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin-bottom: 0.75rem;
+  }
+  .context-ref-chip {
+    display: inline-flex;
+    align-items: center;
+    max-width: 100%;
+    padding: 0.2rem 0.5rem;
+    border-radius: 6px;
+    font-size: 0.82rem;
+    background: #f1f5f9;
+    border: 1px solid #cbd5e1;
+    color: #1e293b;
+    overflow-wrap: anywhere;
+  }
+  a.context-ref-chip {
+    color: var(--primary);
+    background: #eff6ff;
+    border-color: #bfdbfe;
+  }
+  .approval-resolve-form textarea {
+    min-height: 58px;
+    margin-bottom: 0.5rem;
+    font-size: 15px;
+  }
+  .approval-actions {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+    gap: 0.55rem;
+  }
+  .approval-opt-btn {
+    margin-top: 0;
+    min-height: 44px;
+    padding: 0.65rem 0.9rem;
+    text-align: center;
+    font-size: 0.96rem;
+    border-radius: 8px;
+    width: 100%;
+  }
+  .approval-outcome {
+    background: #f8fafc;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 0.6rem 0.75rem;
+    margin-top: 0.5rem;
+  }
+  .approval-cancel-details {
+    margin-top: 0.75rem;
+  }
+  .approval-cancel-details summary {
+    font-size: 0.86rem;
+    color: var(--muted);
+  }
+  .approval-cancel-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-top: 0.45rem;
+    align-items: center;
+  }
+  .approval-cancel-row input[type="text"] {
+    flex: 1 1 200px;
+    font-size: 14px;
+    padding: 0.42rem 0.55rem;
+  }
+  @media (max-width: 520px) {
+    .approval-actions {
+      grid-template-columns: 1fr;
+    }
+    .approvals-board-filter {
+      width: 100%;
+    }
+    .approvals-board-filter select {
+      flex: 1 1 auto;
+    }
+  }
+</style>
+
+<div class="approvals-header">
+  <h1>Approvals</h1>
+  {% if boards %}
+  <form method="get" action="/approvals" class="approvals-board-filter">
+    <input type="hidden" name="status" value="{{ status }}">
+    <input type="hidden" name="scope" value="{{ scope }}">
+    <select name="board" aria-label="Filter by board" onchange="this.form.submit()">
+      <option value="">All boards</option>
+      {% for b in boards %}
+      <option value="{{ b.slug }}" {% if board_filter == b.slug %}selected{% endif %}>{{ b.slug }} — {{ b.name }}</option>
+      {% endfor %}
+    </select>
+    <noscript><button type="submit" class="sm">Filter</button></noscript>
+  </form>
+  {% endif %}
+</div>
+
+<div class="subnav" aria-label="Queue scope">
+  <a href="/approvals?status={{ status }}&amp;scope=mine{% if board_filter %}&amp;board={{ board_filter | urlencode }}{% endif %}"
+     class="{% if scope == 'mine' %}active{% endif %}">
+    Assigned to me ({{ pending_mine_count }})
+  </a>
+  <a href="/approvals?status={{ status }}&amp;scope=all{% if board_filter %}&amp;board={{ board_filter | urlencode }}{% endif %}"
+     class="{% if scope == 'all' %}active{% endif %}">
+    All visible ({{ pending_all_count }})
+  </a>
+</div>
+
+<div class="subnav" aria-label="Status filter">
+  {% for st in ['pending', 'resolved', 'cancelled', 'expired', 'all'] %}
+  <a href="/approvals?status={{ st }}&amp;scope={{ scope }}{% if board_filter %}&amp;board={{ board_filter | urlencode }}{% endif %}"
+     class="{% if status == st %}active{% endif %}">
+    {{ st | capitalize }}
+  </a>
+  {% endfor %}
+</div>
+
+{% if not approvals %}
+<div class="card">
+  <p class="meta" style="margin:0">
+    {% if status == 'pending' and scope == 'mine' %}
+      No pending approvals assigned to @{{ ctx.handle }}.
+    {% elif status == 'pending' %}
+      No pending approvals right now.
+    {% else %}
+      No {{ status }} approvals match this filter.
+    {% endif %}
+  </p>
+</div>
+{% else %}
+  {% for a in approvals %}
+  <article class="card approval-card {% if a.status == 'pending' and a.priority == 'urgent' %}is-urgent{% elif a.status == 'resolved' %}is-resolved{% elif a.status == 'cancelled' %}is-cancelled{% elif a.status == 'expired' %}is-expired{% endif %}"
+           id="approval-{{ a.board_slug }}-{{ a.ref }}">
+    <div class="approval-top">
+      <div class="approval-badges">
+        <a class="badge badge-task" href="/b/{{ a.board_slug }}">{{ a.board_slug }}</a>
+        <span class="approval-ref">{{ a.ref }}</span>
+        {% if a.priority == 'urgent' %}
+          <span class="badge badge-blocker">URGENT</span>
+        {% endif %}
+        {% if a.status == 'pending' %}
+          <span class="badge badge-pending">pending</span>
+        {% elif a.status == 'resolved' %}
+          <span class="badge badge-ok">resolved</span>
+        {% elif a.status == 'cancelled' %}
+          <span class="badge badge-suppressed">cancelled</span>
+        {% elif a.status == 'expired' %}
+          <span class="badge badge-warn">expired</span>
+        {% endif %}
+      </div>
+      <span class="meta">{{ a.created_at | chicago_time }}</span>
+    </div>
+
+    <h2 class="approval-title">{{ a.title }}</h2>
+
+    <div class="meta approval-meta">
+      <span>From <strong>@{{ a.requested_by_handle }}</strong></span>
+      <span>For <strong>@{{ a.assigned_to_handle }}</strong></span>
+      {% if a.expires_at %}
+      <span>Expires {{ a.expires_at | chicago_time }}</span>
+      {% endif %}
+      <a href="/b/{{ a.board_slug }}/t/{{ a.thread_id }}">Thread: {{ a.thread_title }}</a>
+    </div>
+
+    <div class="md-body approval-summary">{{ a.summary_md | md }}</div>
+
+    {% if a.context_refs %}
+    <div class="context-refs" aria-label="Context references">
+      {% for cref in a.context_refs %}
+        {% if cref.lower().startswith(('https://', 'http://')) %}
+          <a class="context-ref-chip" href="{{ cref }}" target="_blank" rel="noopener noreferrer">{{ cref }}</a>
+        {% else %}
+          <code class="context-ref-chip">{{ cref }}</code>
+        {% endif %}
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    {% if a.can_resolve %}
+    <form method="post" action="/approvals/{{ a.board_slug }}/{{ a.ref }}/resolve" class="approval-resolve-form">
+      <input type="hidden" name="csrf_token" value="{{ ctx.csrf_token }}">
+      <input type="hidden" name="return_status" value="{{ status }}">
+      <input type="hidden" name="return_scope" value="{{ scope }}">
+      <input type="hidden" name="return_board" value="{{ board_filter }}">
+      <textarea name="comment_md"
+                rows="2"
+                aria-label="Optional note for {{ a.ref }}"
+                placeholder="Optional note for @{{ a.requested_by_handle }} (sent when you tap a decision)..."></textarea>
+      <div class="approval-actions">
+        {% for opt in a.options %}
+        <button type="submit"
+                name="option"
+                value="{{ opt.id }}"
+                class="approval-opt-btn {% if opt.style == 'danger' %}danger{% elif opt.style == 'secondary' %}secondary{% endif %}">
+          {{ opt.label }}
+        </button>
+        {% endfor %}
+      </div>
+    </form>
+    {% endif %}
+
+    {% if a.can_cancel %}
+    <details class="approval-cancel-details">
+      <summary>Cancel {{ a.ref }}</summary>
+      <form method="post" action="/approvals/{{ a.board_slug }}/{{ a.ref }}/cancel" class="approval-cancel-row">
+        <input type="hidden" name="csrf_token" value="{{ ctx.csrf_token }}">
+        <input type="hidden" name="return_status" value="{{ status }}">
+        <input type="hidden" name="return_scope" value="{{ scope }}">
+        <input type="hidden" name="return_board" value="{{ board_filter }}">
+        <input type="text" name="reason" placeholder="Optional cancellation reason">
+        <button type="submit" class="sm secondary">Confirm Cancel</button>
+      </form>
+    </details>
+    {% endif %}
+
+    {% if a.status != 'pending' %}
+    <div class="approval-outcome">
+      <div class="meta">
+        {% if a.status == 'resolved' %}
+          Selected: <strong>{{ a.selected_option_label }}</strong> (<code>{{ a.selected_option }}</code>)
+          {% if a.resolved_by_handle %} · by <strong>@{{ a.resolved_by_handle }}</strong>{% endif %}
+        {% elif a.status == 'cancelled' %}
+          Cancelled{% if a.resolved_by_handle %} by <strong>@{{ a.resolved_by_handle }}</strong>{% endif %}
+        {% elif a.status == 'expired' %}
+          Expired without response
+        {% endif %}
+        {% if a.resolved_at %} · {{ a.resolved_at | chicago_time }}{% endif %}
+      </div>
+      {% if a.comment_md %}
+      <div class="md-body" style="margin-top:0.35rem">{{ a.comment_md | md }}</div>
+      {% endif %}
+    </div>
+    {% endif %}
+  </article>
+  {% endfor %}
+{% endif %}
+{% endblock %}

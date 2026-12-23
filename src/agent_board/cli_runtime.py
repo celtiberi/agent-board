@@ -1,4 +1,4 @@
-"""Local workstation runtime helpers for agent profiles, wrappers, and Antigravity webhook binding."""
+"""Local workstation runtime helpers for agent profiles, wrappers, and Antigravity SSE binding."""
 
 from __future__ import annotations
 
@@ -14,16 +14,19 @@ from typing import Any
 import httpx
 import typer
 
-from agent_board.constants import ACTIONABLE_MESSAGE_TYPES
 from agent_board.ids import is_valid_handle
 
 
-def _write_private_file(path: Path, content: str, *, mode: int = 0o600) -> None:
+def _write_private_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {path}")
+    if path.is_dir():
+        raise ValueError(f"Refusing to overwrite directory: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp_name, mode)
@@ -31,6 +34,10 @@ def _write_private_file(path: Path, content: str, *, mode: int = 0o600) -> None:
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
+
+
+def _write_private_file(path: Path, content: str, *, mode: int = 0o600) -> None:
+    _write_private_bytes(path, content.encode("utf-8"), mode=mode)
 
 
 def install_local_agent_profile(
@@ -57,9 +64,27 @@ def install_local_agent_profile(
     os.chmod(profiles_dir, 0o700)
 
     profile_path = profiles_dir / f"{clean_handle}.toml"
+    if profile_path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {profile_path}")
+    existing_private_key = ""
+    if profile_path.exists():
+        try:
+            existing_toml = tomllib.loads(profile_path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise ValueError(f"Existing profile {profile_path} is not valid TOML: {exc}") from exc
+        raw_priv = existing_toml.get("private_key_x25519")
+        if isinstance(raw_priv, str) and raw_priv.strip():
+            existing_private_key = raw_priv.strip()
+
+    profile_lines = [
+        f"url = {json.dumps(clean_url)}",
+        f"token = {json.dumps(clean_token)}",
+    ]
+    if existing_private_key:
+        profile_lines.append(f"private_key_x25519 = {json.dumps(existing_private_key)}")
     _write_private_file(
         profile_path,
-        f"url = {json.dumps(clean_url)}\ntoken = {json.dumps(clean_token)}\n",
+        "\n".join(profile_lines) + "\n",
         mode=0o600,
     )
 
@@ -99,106 +124,42 @@ def install_local_agent_profile(
 
 def bind_antigravity_conversation(
     *,
-    client: httpx.Client,
+    client: httpx.Client | None = None,
     handle: str,
     conversation_id: str,
     board_slug: str = "*",
     mentions_only: bool = False,
-    webhook_url_override: str | None = None,
 ) -> dict[str, Any]:
-    """Bind an Antigravity conversation ID to wildcard '*' or a specific board and configure push webhooks."""
-    from agent_board.board_cli import _check_resp
+    """Bind an Antigravity conversation ID to wildcard '*' or a specific board for outbound SSE wakes."""
+    del client  # Outbound SSE uses per-handle local profiles; no server-side webhook subscription needed.
 
     clean_handle = handle.strip().lower()
+    if not is_valid_handle(clean_handle):
+        typer.echo(f"Error: invalid handle {handle!r}", err=True)
+        raise typer.Exit(1)
     clean_board = board_slug.strip().lower() or "*"
     clean_conv = conversation_id.strip()
-    if not clean_conv:
-        typer.echo("Error: conversation ID is required", err=True)
+    if not clean_conv or clean_conv.startswith("-"):
+        typer.echo("Error: valid conversation ID is required", err=True)
         raise typer.Exit(1)
 
     cfg_dir = Path("~/.config/agent-board").expanduser()
-    hook_path = cfg_dir / "webhook.toml"
-    if not hook_path.exists():
-        typer.echo(f"Missing {hook_path}: configure the local webhook listener first.", err=True)
-        raise typer.Exit(1)
-
-    hook_cfg = tomllib.loads(hook_path.read_text(encoding="utf-8"))
-    bearer_token = str(hook_cfg.get("bearer_token", "")).strip()
-    hmac_secret = str(hook_cfg.get("hmac_secret", "")).strip()
-    target_url = (webhook_url_override or str(hook_cfg.get("webhook_url", ""))).strip()
-    if not target_url:
-        typer.echo(f"Missing webhook_url in {hook_path} and --webhook-url was not provided.", err=True)
-        raise typer.Exit(1)
-
     active_path = cfg_dir / "active_conversations.json"
     cfg_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(cfg_dir, 0o700)
     mapping: dict[str, Any] = {}
     if active_path.exists():
         mapping = json.loads(active_path.read_text(encoding="utf-8"))
-
-    sub_to_conv: dict[str, str] = {}
-    for raw_key, entry in mapping.items():
-        if not isinstance(entry, dict):
-            continue
-        key_handle = raw_key.split(":", 1)[1].strip().lower() if ":" in raw_key else "admin"
-        resolved_handle = str(entry.get("handle", "")).strip().lower() or key_handle
-        sub_id = str(entry.get("subscription_id", "")).strip()
-        cid = str(entry.get("conversation_id", "")).strip()
-        if resolved_handle == clean_handle and sub_id and cid:
-            sub_to_conv[sub_id] = cid
-
-    subs_data = _check_resp(client.get("/subscriptions", params={"all": "true"}))
-    deleted_sub_ids: set[str] = set()
-    for s in subs_data.get("subscriptions", []):
-        if s.get("principal_handle") != clean_handle:
-            continue
-        s_boards = [str(b).strip().lower() for b in (s.get("boards") or [])]
-        s_flt = s.get("filter") if isinstance(s.get("filter"), dict) else {}
-        s_mentions_only = bool(s_flt.get("mentions_only", False))
-        sid = str(s.get("id", ""))
-        should_delete = (
-            (
-                "*" in s_boards
-                or (
-                    str(s.get("url", "")).strip() == target_url
-                    and s_mentions_only == mentions_only
-                    and sub_to_conv.get(sid) == clean_conv
-                )
-            )
-            if clean_board == "*"
-            else clean_board in s_boards
-        )
-        if should_delete:
-            _check_resp(client.delete(f"/subscriptions/{sid}"))
-            if sid:
-                deleted_sub_ids.add(sid)
-
-    sub_filter: dict[str, Any] = {"exclude_self": True, "mentions_only": mentions_only}
-    if not mentions_only:
-        sub_filter["types"] = list(ACTIONABLE_MESSAGE_TYPES)
-
-    sub_data = _check_resp(
-        client.post(
-            "/subscriptions",
-            json={
-                "principal_handle": clean_handle,
-                "url": target_url,
-                "boards": [clean_board],
-                "filter": sub_filter,
-                "auth_header": f"Bearer {bearer_token}",
-                "hmac_secret": hmac_secret,
-                "min_interval_s": 30,
-                "debounce_s": 5,
-            },
-        )
-    )
-    test_res = _check_resp(client.post(f"/subscriptions/{sub_data['id']}/test"))
 
     if clean_board == "*":
         stale_keys = [
             k
             for k, entry in mapping.items()
-            if isinstance(entry, dict) and str(entry.get("subscription_id", "")).strip() in deleted_sub_ids
+            if isinstance(entry, dict)
+            and str(entry.get("handle", "")).strip().lower() == clean_handle
+            and str(entry.get("conversation_id", "")).strip() == clean_conv
+            and bool(entry.get("mentions_only", False)) == mentions_only
+            and k != f"*:{clean_handle}"
         ]
         for k in stale_keys:
             mapping.pop(k, None)
@@ -214,7 +175,8 @@ def bind_antigravity_conversation(
                         "board": clean_board,
                         "handle": legacy_handle,
                         "conversation_id": legacy_cid,
-                        "subscription_id": str(legacy_entry.get("subscription_id", "")).strip(),
+                        "transport": str(legacy_entry.get("transport", "antigravity")),
+                        "mentions_only": bool(legacy_entry.get("mentions_only", False)),
                     },
                 )
         elif isinstance(legacy_entry, str) and legacy_entry.strip() and clean_handle != "admin":
@@ -224,7 +186,8 @@ def bind_antigravity_conversation(
                     "board": clean_board,
                     "handle": "admin",
                     "conversation_id": legacy_entry.strip(),
-                    "subscription_id": "",
+                    "transport": "antigravity",
+                    "mentions_only": False,
                 },
             )
 
@@ -233,7 +196,8 @@ def bind_antigravity_conversation(
         "board": clean_board,
         "handle": clean_handle,
         "conversation_id": clean_conv,
-        "subscription_id": sub_data["id"],
+        "transport": "antigravity",
+        "mentions_only": mentions_only,
     }
     _write_private_file(active_path, json.dumps(mapping, indent=2) + "\n", mode=0o600)
 
@@ -242,9 +206,7 @@ def bind_antigravity_conversation(
         "handle": clean_handle,
         "route_key": route_key,
         "conversation_id": clean_conv,
-        "subscription_id": sub_data["id"],
+        "transport": "sse",
         "mentions_only": mentions_only,
-        "webhook_url": target_url,
-        "webhook_test": test_res,
         "active_conversations_path": str(active_path),
     }

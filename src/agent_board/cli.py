@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import tempfile
 from pathlib import Path
+from types import FrameType
+from typing import Any
 
 import typer
 import uvicorn
@@ -260,6 +263,26 @@ def restore_test(
             services.close()
 
 
+class _GracefulServer(uvicorn.Server):
+    """Uvicorn server that shuts down the SSE EventBus immediately upon exit signals."""
+
+    def __init__(self, config: uvicorn.Config, *, services: AppServices) -> None:
+        super().__init__(config)
+        self._services = services
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+            loop.call_soon_threadsafe(self._services.event_bus.shutdown)
+        except RuntimeError:
+            self._services.event_bus.shutdown()
+        super().handle_exit(sig, frame)
+
+    async def shutdown(self, sockets: list[Any] | None = None) -> None:
+        self._services.event_bus.shutdown()
+        await super().shutdown(sockets=sockets)
+
+
 @admin_app.command()
 def serve(
     bind: str | None = typer.Option(None, "--bind", help="host:port override"),
@@ -287,6 +310,7 @@ def serve(
             port=port,
             reload=True,
             proxy_headers=False,
+            timeout_graceful_shutdown=5,
         )
     else:
         from agent_board.app import create_app
@@ -294,7 +318,15 @@ def serve(
         services = AppServices.create(settings)
         try:
             app = create_app(services)
-            uvicorn.run(app, host=host, port=port, proxy_headers=False)
+            config = uvicorn.Config(
+                app,
+                host=host,
+                port=port,
+                proxy_headers=False,
+                timeout_graceful_shutdown=5,
+            )
+            server = _GracefulServer(config, services=services)
+            server.run()
         finally:
             services.close()
 
@@ -323,8 +355,27 @@ def claude_channel_cmd(
         "--config-dir",
         help="Optional Agent Board config directory override (defaults to ~/.config/agent-board).",
     ),
+    boards: str = typer.Option("*", "--boards", help="Board slug(s) or '*' for outbound SSE stream."),
+    mentions_only: bool = typer.Option(False, "--mentions-only", help="Only wake on mentions/urgent events."),
+    url: str | None = typer.Option(None, "--url", help="Optional server URL override for direct SSE mode."),
+    token: str | None = typer.Option(None, "--token", help="Optional Bearer token override for direct SSE mode."),
+    mode: str = typer.Option(
+        "auto",
+        "--mode",
+        help="Wake transport mode: 'auto' (direct outbound SSE if profile exists), 'sse', or 'socket'.",
+    ),
 ) -> None:
-    """Run a stdio Claude Code MCP Channel listener backed by a 0600 Unix domain socket."""
+    """Run a stdio Claude Code MCP Channel listener (direct outbound SSE primary, Unix socket optional)."""
     from agent_board.claude_channel import run_claude_channel
 
-    raise SystemExit(run_claude_channel(handle, config_dir=config_dir))
+    raise SystemExit(
+        run_claude_channel(
+            handle,
+            config_dir=config_dir,
+            url=url,
+            token=token,
+            boards=boards,
+            mentions_only=mentions_only,
+            mode=mode,
+        )
+    )

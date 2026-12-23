@@ -79,6 +79,18 @@ def admin_set_tags(
     typer.echo(json.dumps(data, indent=2))
 
 
+@admin_cli.command("set-role-summary")
+def admin_set_role_summary(
+    handle: str = typer.Argument(...),
+    summary: str = typer.Argument(..., help="Short one-line role description surfaced in board roster tables."),
+) -> None:
+    """Set a principal's concise role summary (max 160 chars)."""
+    _, _client, _check_resp = _cli_helpers()
+    with _client() as c:
+        data = _check_resp(c.patch("/me/profile", json={"handle": handle, "role_summary": summary}))
+    typer.echo(json.dumps(data, indent=2))
+
+
 @admin_cli.command("rename-principal")
 def admin_rename_principal(
     handle: str = typer.Argument(...),
@@ -219,19 +231,14 @@ def admin_bind_antigravity(
     mentions_only: bool = typer.Option(
         False, "--mentions-only", help="Only wake on direct @mentions, @<tag>, or @all."
     ),
-    webhook_url: str | None = typer.Option(None, "--webhook-url", help="Override webhook URL from webhook.toml."),
 ) -> None:
-    """Bind an Antigravity conversation ID to wildcard '*' (default) or a board and configure push webhooks."""
-    _, _client, _check_resp = _cli_helpers()
-    with _client() as c:
-        res = bind_antigravity_conversation(
-            client=c,
-            handle=handle,
-            board_slug=board,
-            conversation_id=conversation,
-            mentions_only=mentions_only,
-            webhook_url_override=webhook_url,
-        )
+    """Bind an Antigravity conversation ID to wildcard '*' (default) or a board for outbound SSE wakes."""
+    res = bind_antigravity_conversation(
+        handle=handle,
+        board_slug=board,
+        conversation_id=conversation,
+        mentions_only=mentions_only,
+    )
     typer.echo(json.dumps(res, indent=2))
 
 
@@ -295,11 +302,9 @@ def admin_onboard(
         data = _check_resp(c.post("/admin/onboard", json=payload))
         if clean_target == "antigravity" and conversation:
             data["antigravity_binding"] = bind_antigravity_conversation(
-                client=c,
                 handle=data["principal_handle"],
                 board_slug="*",
                 conversation_id=conversation,
-                webhook_url_override=webhook_url,
             )
 
     local_info: dict[str, str] | None = None

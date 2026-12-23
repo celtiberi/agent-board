@@ -234,13 +234,11 @@ def test_local_agent_profile_installer_and_loader(tmp_path: object, monkeypatch:
     assert tok == "ab_test_research_token_123"
 
 
-def test_bind_antigravity_conversation_writes_routing_and_sub(
+def test_bind_antigravity_conversation_writes_sse_routing(
     tmp_path: object, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import json
     from pathlib import Path
-
-    import httpx
 
     from agent_board.board_cli import bind_antigravity_conversation
 
@@ -248,106 +246,41 @@ def test_bind_antigravity_conversation_writes_routing_and_sub(
     monkeypatch.setenv("HOME", str(fake_home))
 
     cfg_dir = fake_home / ".config" / "agent-board"
-    cfg_dir.mkdir(parents=True, exist_ok=True)
-    (cfg_dir / "webhook.toml").write_text(
-        'listen_host = "127.0.0.1"\n'
-        "listen_port = 8795\n"
-        'webhook_url = "http://worker.example:8795/webhook"\n'
-        'bearer_token = "whk_test"\n'
-        'hmac_secret = "whsec_test"\n',
-        encoding="utf-8",
+
+    # Works cleanly with zero webhook.toml required (outbound SSE transport)
+    res = bind_antigravity_conversation(
+        handle="research-agent",
+        board_slug="alpha",
+        conversation_id="11111111-2222-3333-4444-555555555555",
     )
 
-    calls: list[tuple[str, str]] = []
-
-    def _handler(request: httpx.Request) -> httpx.Response:
-        calls.append((request.method, request.url.path))
-        if request.method == "GET" and request.url.path == "/api/v1/subscriptions":
-            return httpx.Response(200, json={"subscriptions": []})
-        if request.method == "POST" and request.url.path == "/api/v1/subscriptions":
-            return httpx.Response(201, json={"id": "01TESTSUB123", "url": "http://worker.example:8795/webhook"})
-        if request.method == "POST" and request.url.path == "/api/v1/subscriptions/01TESTSUB123/test":
-            return httpx.Response(200, json={"ok": True, "status_code": 200, "error": None})
-        return httpx.Response(404, json={"error": "not_found"})
-
-    with httpx.Client(base_url="http://test/api/v1", transport=httpx.MockTransport(_handler)) as client:
-        res = bind_antigravity_conversation(
-            client=client,
-            handle="research-agent",
-            board_slug="alpha",
-            conversation_id="11111111-2222-3333-4444-555555555555",
-        )
-
-    assert res["subscription_id"] == "01TESTSUB123"
+    assert res["transport"] == "sse"
     assert res["route_key"] == "alpha:research-agent"
-    assert ("POST", "/api/v1/subscriptions") in calls
-    assert ("POST", "/api/v1/subscriptions/01TESTSUB123/test") in calls
 
     active_json = json.loads((cfg_dir / "active_conversations.json").read_text(encoding="utf-8"))
     assert active_json["alpha:research-agent"] == {
         "board": "alpha",
         "handle": "research-agent",
         "conversation_id": "11111111-2222-3333-4444-555555555555",
-        "subscription_id": "01TESTSUB123",
+        "transport": "antigravity",
+        "mentions_only": False,
     }
 
-    # Binding a second agent on the same board migrates any legacy bare board key without clobbering it,
-    # and does NOT delete the agent's subscriptions on other boards sharing the same webhook URL.
+    # Binding a second agent on the same board migrates any legacy bare board key without clobbering it.
     active_json["alpha"] = {
         "conversation_id": "00000000-1111-2222-3333-444444444444",
         "handle": "dev-agent",
-        "subscription_id": "01DEVSUB",
+        "transport": "antigravity",
     }
     del active_json["alpha:research-agent"]
     (cfg_dir / "active_conversations.json").write_text(json.dumps(active_json), encoding="utf-8")
 
-    deleted_sub_ids: list[str] = []
-    sub_seq = 0
+    res2 = bind_antigravity_conversation(
+        handle="research-agent",
+        board_slug="alpha",
+        conversation_id="22222222-3333-4444-5555-666666666666",
+    )
 
-    def _multi_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal sub_seq
-        if request.method == "GET" and request.url.path == "/api/v1/subscriptions":
-            return httpx.Response(
-                200,
-                json={
-                    "subscriptions": [
-                        {
-                            "id": "01BETASUB",
-                            "principal_handle": "research-agent",
-                            "boards": ["beta"],
-                            "url": "http://worker.example:8795/webhook",
-                        },
-                        {
-                            "id": "01OLDALPHASUB",
-                            "principal_handle": "research-agent",
-                            "boards": ["alpha"],
-                            "url": "http://worker.example:8795/webhook",
-                        },
-                    ]
-                },
-            )
-        if request.method == "DELETE" and request.url.path.startswith("/api/v1/subscriptions/"):
-            deleted_sub_ids.append(request.url.path.rsplit("/", 1)[-1])
-            return httpx.Response(200, json={"deleted": True})
-        if request.method == "POST" and request.url.path == "/api/v1/subscriptions":
-            sub_seq += 1
-            return httpx.Response(
-                201,
-                json={"id": f"01NEWSUB{sub_seq}", "url": "http://worker.example:8795/webhook"},
-            )
-        if request.method == "POST" and request.url.path.endswith("/test"):
-            return httpx.Response(200, json={"ok": True, "status_code": 200, "error": None})
-        return httpx.Response(404, json={"error": "not_found"})
-
-    with httpx.Client(base_url="http://test/api/v1", transport=httpx.MockTransport(_multi_handler)) as client:
-        res2 = bind_antigravity_conversation(
-            client=client,
-            handle="research-agent",
-            board_slug="alpha",
-            conversation_id="22222222-3333-4444-5555-666666666666",
-        )
-
-    assert deleted_sub_ids == ["01OLDALPHASUB"]
     assert res2["route_key"] == "alpha:research-agent"
     updated_active = json.loads((cfg_dir / "active_conversations.json").read_text(encoding="utf-8"))
     assert "alpha" not in updated_active
@@ -355,13 +288,15 @@ def test_bind_antigravity_conversation_writes_routing_and_sub(
         "board": "alpha",
         "handle": "dev-agent",
         "conversation_id": "00000000-1111-2222-3333-444444444444",
-        "subscription_id": "01DEVSUB",
+        "transport": "antigravity",
+        "mentions_only": False,
     }
     assert updated_active["alpha:research-agent"] == {
         "board": "alpha",
         "handle": "research-agent",
         "conversation_id": "22222222-3333-4444-5555-666666666666",
-        "subscription_id": "01NEWSUB1",
+        "transport": "antigravity",
+        "mentions_only": False,
     }
 
 
@@ -371,8 +306,6 @@ def test_bind_antigravity_wildcard_default_and_mentions_only_cleanup(
     import json
     from pathlib import Path
 
-    import httpx
-
     from agent_board.board_cli import bind_antigravity_conversation
 
     fake_home = Path(str(tmp_path))
@@ -380,14 +313,6 @@ def test_bind_antigravity_wildcard_default_and_mentions_only_cleanup(
 
     cfg_dir = fake_home / ".config" / "agent-board"
     cfg_dir.mkdir(parents=True, exist_ok=True)
-    (cfg_dir / "webhook.toml").write_text(
-        'listen_host = "127.0.0.1"\n'
-        "listen_port = 8795\n"
-        'webhook_url = "http://worker.example:8795/webhook"\n'
-        'bearer_token = "whk_test"\n'
-        'hmac_secret = "whsec_test"\n',
-        encoding="utf-8",
-    )
 
     conv_dev = "11111111-1111-1111-1111-111111111111"
     conv_owner = "99999999-9999-9999-9999-999999999999"
@@ -398,142 +323,62 @@ def test_bind_antigravity_wildcard_default_and_mentions_only_cleanup(
                     "board": "alpha",
                     "handle": "dev-agent",
                     "conversation_id": conv_dev,
-                    "subscription_id": "01DEV_ALPHA",
+                    "mentions_only": False,
                 },
                 "beta:dev-agent": {
                     "board": "beta",
                     "handle": "dev-agent",
                     "conversation_id": conv_dev,
-                    "subscription_id": "01DEV_BETA",
+                    "mentions_only": False,
                 },
                 "beta:other-agent": {
                     "board": "beta",
                     "handle": "other-agent",
                     "conversation_id": "22222222-2222-2222-2222-222222222222",
-                    "subscription_id": "01OTHER_BETA",
+                    "mentions_only": False,
                 },
                 "alpha:admin": {
                     "board": "alpha",
                     "handle": "admin",
                     "conversation_id": conv_owner,
-                    "subscription_id": "01OWNER_ALPHA_ALL",
+                    "mentions_only": False,
                 },
                 "*:admin": {
                     "board": "*",
                     "handle": "admin",
                     "conversation_id": conv_owner,
-                    "subscription_id": "01OWNER_OLD_WILD",
+                    "mentions_only": True,
                 },
             }
         ),
         encoding="utf-8",
     )
 
-    server_subs = [
-        {
-            "id": "01DEV_ALPHA",
-            "principal_handle": "dev-agent",
-            "boards": ["alpha"],
-            "url": "http://worker.example:8795/webhook",
-            "filter": {"exclude_self": True, "mentions_only": False},
-        },
-        {
-            "id": "01DEV_BETA",
-            "principal_handle": "dev-agent",
-            "boards": ["beta"],
-            "url": "http://worker.example:8795/webhook",
-            "filter": {"exclude_self": True, "mentions_only": False},
-        },
-        {
-            "id": "01DEV_OTHER_CONV",
-            "principal_handle": "dev-agent",
-            "boards": ["gamma"],
-            "url": "http://worker.example:8795/webhook",
-            "filter": {"exclude_self": True, "mentions_only": False},
-        },
-        {
-            "id": "01OTHER_BETA",
-            "principal_handle": "other-agent",
-            "boards": ["beta"],
-            "url": "http://worker.example:8795/webhook",
-            "filter": {"exclude_self": True, "mentions_only": False},
-        },
-        {
-            "id": "01OWNER_ALPHA_ALL",
-            "principal_handle": "admin",
-            "boards": ["alpha"],
-            "url": "http://worker.example:8795/webhook",
-            "filter": {"exclude_self": True, "mentions_only": False},
-        },
-        {
-            "id": "01OWNER_OLD_WILD",
-            "principal_handle": "admin",
-            "boards": ["alpha", "beta"],
-            "url": "http://worker.example:8795/webhook",
-            "filter": {"exclude_self": True, "mentions_only": True},
-        },
-    ]
-    deleted_ids: list[str] = []
-    created_payloads: list[dict[str, object]] = []
-    created_seq = 0
-
-    def _handler(request: httpx.Request) -> httpx.Response:
-        nonlocal created_seq
-        if request.method == "GET" and request.url.path == "/api/v1/subscriptions":
-            return httpx.Response(200, json={"subscriptions": server_subs})
-        if request.method == "DELETE" and request.url.path.startswith("/api/v1/subscriptions/"):
-            deleted_ids.append(request.url.path.rsplit("/", 1)[-1])
-            return httpx.Response(200, json={"deleted": True})
-        if request.method == "POST" and request.url.path == "/api/v1/subscriptions":
-            created_seq += 1
-            created_payloads.append(json.loads(request.content.decode("utf-8")))
-            return httpx.Response(
-                201,
-                json={"id": f"01NEWWILD{created_seq}", "url": "http://worker.example:8795/webhook"},
-            )
-        if request.method == "POST" and request.url.path.endswith("/test"):
-            return httpx.Response(200, json={"ok": True, "status_code": 200, "error": None})
-        return httpx.Response(404, json={"error": "not_found"})
-
-    with httpx.Client(base_url="http://test/api/v1", transport=httpx.MockTransport(_handler)) as client:
-        res_dev = bind_antigravity_conversation(
-            client=client,
-            handle="dev-agent",
-            conversation_id=conv_dev,
-        )
-        res_owner = bind_antigravity_conversation(
-            client=client,
-            handle="admin",
-            conversation_id=conv_owner,
-            mentions_only=True,
-        )
+    res_dev = bind_antigravity_conversation(
+        handle="dev-agent",
+        conversation_id=conv_dev,
+    )
+    res_owner = bind_antigravity_conversation(
+        handle="admin",
+        conversation_id=conv_owner,
+        mentions_only=True,
+    )
 
     assert res_dev["board"] == "*"
     assert res_dev["route_key"] == "*:dev-agent"
     assert res_dev["mentions_only"] is False
-    assert created_payloads[0]["boards"] == ["*"]
-    assert created_payloads[0]["filter"] == {
-        "exclude_self": True,
-        "mentions_only": False,
-        "types": ["task", "question", "issue", "decision", "retest_report", "status"],
-    }
 
     assert res_owner["board"] == "*"
     assert res_owner["route_key"] == "*:admin"
     assert res_owner["mentions_only"] is True
-    assert created_payloads[1]["boards"] == ["*"]
-    assert created_payloads[1]["filter"] == {"exclude_self": True, "mentions_only": True}
-
-    # Same-conv, same-filter per-board subs deleted; different filter override on alpha:admin & other agent preserved.
-    assert set(deleted_ids) == {"01DEV_ALPHA", "01DEV_BETA", "01OWNER_OLD_WILD"}
 
     active_json = json.loads((cfg_dir / "active_conversations.json").read_text(encoding="utf-8"))
     assert "alpha" not in active_json
     assert "beta:dev-agent" not in active_json
-    assert active_json["*:dev-agent"]["subscription_id"] == "01NEWWILD1"
-    assert active_json["beta:other-agent"]["subscription_id"] == "01OTHER_BETA"
-    assert active_json["alpha:admin"]["subscription_id"] == "01OWNER_ALPHA_ALL"
-    assert active_json["*:admin"]["subscription_id"] == "01NEWWILD2"
+    assert active_json["*:dev-agent"]["conversation_id"] == conv_dev
+    assert active_json["beta:other-agent"]["conversation_id"] == "22222222-2222-2222-2222-222222222222"
+    assert active_json["alpha:admin"]["mentions_only"] is False
+    assert active_json["*:admin"]["mentions_only"] is True
 
 
 async def test_reserved_broadcast_handles_rejected_on_creation_and_onboarding(env: BoardTestEnv) -> None:

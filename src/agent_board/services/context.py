@@ -10,6 +10,7 @@ from typing import Any
 from agent_board.config import Settings
 from agent_board.crypto import SecretBox
 from agent_board.secrets_scan import SecretRedactor
+from agent_board.services.event_bus import EventBus
 from agent_board.store.db import Database
 
 ROLE_RANK: dict[str, int] = {
@@ -93,6 +94,7 @@ class AppServices:
     rate_limiter: Any = None
     nudge_worker: Any = None
     backup_task: Any = None
+    event_bus: EventBus = field(default_factory=EventBus)
 
     @classmethod
     def create(cls, settings: Settings) -> AppServices:
@@ -121,7 +123,9 @@ class AppServices:
             message_schemas=schemas,
             redactor=redactor,
             rate_limiter=limiter,
+            event_bus=EventBus(),
         )
 
     def close(self) -> None:
+        self.event_bus.shutdown()
         self.db.close()

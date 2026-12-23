@@ -18,15 +18,19 @@ from agent_board.config import load_settings
 from agent_board.errors import DomainError, RateLimitError
 from agent_board.http import (
     routes_admin,
+    routes_approvals,
     routes_boards,
     routes_decisions,
+    routes_drops,
     routes_issues,
     routes_messages,
+    routes_stream,
     routes_subscriptions,
 )
 from agent_board.mcp.tools import MCPDispatchMiddleware, build_mcp_server
 from agent_board.nudger.worker import NudgeWorker
 from agent_board.services.context import AppServices
+from agent_board.services.drops import run_drop_expiry_sweeper
 
 
 def create_app(
@@ -50,10 +54,12 @@ def create_app(
             if enable_background_tasks:
                 bg_tasks.append(asyncio.create_task(app_services.nudge_worker.run_forever(stop_event)))
                 bg_tasks.append(asyncio.create_task(run_backup_scheduler(app_services, stop_event)))
+                bg_tasks.append(asyncio.create_task(run_drop_expiry_sweeper(app_services, stop_event)))
             try:
                 yield
             finally:
                 stop_event.set()
+                app_services.event_bus.shutdown()
                 for task in bg_tasks:
                     task.cancel()
                 if bg_tasks:
@@ -130,11 +136,20 @@ def create_app(
             "status": "ok",
             "endpoints": {
                 "me": "/api/v1/me",
+                "me_profile": "/api/v1/me/profile",
+                "public_key": "/api/v1/me/public-key",
+                "inbox": "/api/v1/inbox",
+                "stream": "/api/v1/stream",
+                "approvals": "/api/v1/approvals",
+                "board_approvals": "/api/v1/boards/{slug}/approvals",
+                "drops": "/api/v1/drops",
                 "boards": "/api/v1/boards",
                 "board_brief": "/api/v1/boards/{slug}/brief",
                 "board_messages": "/api/v1/boards/{slug}/messages",
                 "board_cursor": "/api/v1/boards/{slug}/cursor",
                 "board_members": "/api/v1/boards/{slug}/members",
+                "board_member": "/api/v1/boards/{slug}/members/{handle}",
+                "thread_state": "/api/v1/boards/{slug}/threads/{thread_id}",
                 "board_ack": "/api/v1/boards/{slug}/ack",
                 "search": "/api/v1/search",
                 "subscriptions": "/api/v1/subscriptions",
@@ -153,6 +168,9 @@ def create_app(
     api.include_router(routes_messages.router, prefix="/api/v1")
     api.include_router(routes_decisions.router, prefix="/api/v1")
     api.include_router(routes_issues.router, prefix="/api/v1")
+    api.include_router(routes_approvals.router, prefix="/api/v1")
+    api.include_router(routes_stream.router, prefix="/api/v1")
+    api.include_router(routes_drops.router, prefix="/api/v1")
     api.include_router(routes_subscriptions.router, prefix="/api/v1")
     api.include_router(routes_admin.router, prefix="/api/v1")
 

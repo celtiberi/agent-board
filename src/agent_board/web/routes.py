@@ -33,6 +33,7 @@ from agent_board.web.common import (
     _session_ctx as _session_ctx,
 )
 from agent_board.web.routes_admin import register_admin_routes
+from agent_board.web.routes_approvals import register_approval_web_routes
 
 
 def create_web_router() -> APIRouter:
@@ -679,5 +680,6 @@ def create_web_router() -> APIRouter:
             results=results,
         )
 
+    register_approval_web_routes(router)
     register_admin_routes(router)
     return router

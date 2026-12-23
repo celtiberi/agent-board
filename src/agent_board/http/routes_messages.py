@@ -10,10 +10,32 @@ from fastapi.responses import FileResponse
 from agent_board.http.deps import get_services, require_api_read, require_api_write
 from agent_board.http.models import EditMessageRequest, PostMessageRequest, RedactMessageRequest
 from agent_board.services import attachments as att_svc
+from agent_board.services import inbox as inbox_svc
 from agent_board.services import messages as messages_svc
 from agent_board.services.context import AppServices, AuthContext
 
 router = APIRouter()
+
+
+@router.get("/inbox")
+def get_inbox(
+    board: str | None = Query(default=None),
+    include_cc: bool = Query(default=False),
+    include_fyi: bool = Query(default=False),
+    max_body_bytes: int = Query(default=1200, ge=100, le=65536),
+    limit: int = Query(default=50, ge=1, le=200),
+    ctx: AuthContext = Depends(require_api_read),
+    services: AppServices = Depends(get_services),
+) -> dict[str, Any]:
+    return inbox_svc.get_inbox(
+        services,
+        ctx,
+        board_slug=board,
+        include_cc=include_cc,
+        include_fyi=include_fyi,
+        max_body_bytes=max_body_bytes,
+        limit=limit,
+    )
 
 
 @router.get("/boards/{slug}/messages")
@@ -23,6 +45,7 @@ def read_messages(
     thread: str | None = Query(default=None),
     types: str | None = Query(default=None),
     limit: int = Query(default=200, ge=1, le=1000),
+    max_body_bytes: int | None = Query(default=None, ge=100, le=65536),
     ctx: AuthContext = Depends(require_api_read),
     services: AppServices = Depends(get_services),
 ) -> dict[str, Any]:
@@ -35,6 +58,7 @@ def read_messages(
         thread_id=thread,
         types=type_list,
         limit=limit,
+        max_body_bytes=max_body_bytes,
     )
 
 

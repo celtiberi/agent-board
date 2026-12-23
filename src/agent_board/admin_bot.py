@@ -2,28 +2,30 @@
 
 from __future__ import annotations
 
-import hmac
 import importlib.resources
 import json
 import logging
 import queue
+import random
 import re
 import shlex
 import signal
 import sys
 import threading
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from agent_board.nudger.signing import verify_nudge_signature
-
 logger = logging.getLogger("agent_board_admin_bot")
+
+SSE_CLIENT_ID = "admin-bot/0.8"
+SSE_READ_TIMEOUT_S = 60.0
+SSE_BACKOFF_BASE_S = 1.0
+SSE_BACKOFF_MAX_S = 30.0
 
 _MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([a-z0-9][a-z0-9_-]{0,48}[a-z0-9]?)")
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}[a-z0-9]?$")
@@ -68,24 +70,12 @@ class AdminBotConfig:
     board_url: str
     board_token: str
     handle: str = "board-admin"
-    webhook_bind: str = "127.0.0.1:8793"
-    webhook_bearer: str = ""
-    webhook_hmac_secret: str = ""
     ollama_url: str = ""
     ollama_model: str = "gemma4:12b"
     allowed_callers: tuple[str, ...] = ()
     allowed_tags: tuple[str, ...] = ("dev",)
     allow_server_owners: bool = True
     poll_interval_s: float = 120.0
-
-    def parse_webhook_bind(self) -> tuple[str, int]:
-        raw = self.webhook_bind.strip()
-        if ":" in raw:
-            host, _, port_str = raw.rpartition(":")
-            host = host.strip() or "127.0.0.1"
-            port = int(port_str) if port_str.strip().isdigit() else 8793
-            return host, port
-        return raw or "127.0.0.1", 8793
 
 
 def load_admin_bot_config(path: str | Path) -> AdminBotConfig:
@@ -105,9 +95,6 @@ def load_admin_bot_config(path: str | Path) -> AdminBotConfig:
         board_url=board_url,
         board_token=board_token,
         handle=str(raw.get("handle", "board-admin")).strip().lstrip("@").lower() or "board-admin",
-        webhook_bind=str(raw.get("webhook_bind", "127.0.0.1:8793")).strip() or "127.0.0.1:8793",
-        webhook_bearer=str(raw.get("webhook_bearer", "")).strip(),
-        webhook_hmac_secret=str(raw.get("webhook_hmac_secret", "")).strip(),
         ollama_url=str(raw.get("ollama_url", "")).strip().rstrip("/"),
         ollama_model=str(raw.get("ollama_model", "gemma4:12b")).strip() or "gemma4:12b",
         allowed_callers=allowed_callers,
@@ -1175,16 +1162,6 @@ class AdminBotProcessor:
             self.board.ack(board_slug, max_read_seq)
         return handled
 
-    def heal_own_subscription(self) -> None:
-        """Ensure the bot's own webhook subscription is re-enabled after downtime."""
-        try:
-            for sub in self.board.list_subscriptions():
-                if str(sub.get("principal_handle", "")).lower() == self.bot_handle and not sub.get("active", True):
-                    self.board.enable_subscription(sub["id"])
-                    logger.info("Re-enabled self webhook subscription %s", sub["id"])
-        except Exception as exc:
-            logger.warning("Self subscription heal check failed: %s", exc)
-
     def poll_all_boards(self) -> int:
         """Sweep all boards with unread activity and return number of handled admin commands."""
         total = 0
@@ -1196,88 +1173,120 @@ class AdminBotProcessor:
         return total
 
 
-def _make_webhook_handler(
+class _AdminSSEParser:
+    """Incremental W3C Server-Sent Events parser for admin-bot outbound wakes."""
+
+    def __init__(self) -> None:
+        self._event: str = ""
+        self._data: list[str] = []
+        self._event_id: str | None = None
+
+    def feed_line(self, raw_line: str) -> tuple[str, str, str | None] | None:
+        line = raw_line.rstrip("\r\n")
+        if not line:
+            if not self._data:
+                self._event = ""
+                return None
+            out = (self._event or "message", "\n".join(self._data), self._event_id)
+            self._event = ""
+            self._data.clear()
+            return out
+        if line.startswith(":"):
+            return None
+        field, sep, value = line.partition(":")
+        if not sep:
+            field, value = line, ""
+        elif value.startswith(" "):
+            value = value[1:]
+        if field == "event":
+            self._event = value
+        elif field == "data":
+            self._data.append(value)
+        elif field == "id" and "\x00" not in value:
+            self._event_id = value
+        return None
+
+
+def _consume_sse_stream(
     config: AdminBotConfig,
-    ollama: OllamaIntentParser | None,
     work_q: queue.Queue[str | None],
-) -> type[BaseHTTPRequestHandler]:
-    expected_auth = f"Bearer {config.webhook_bearer}" if config.webhook_bearer else ""
-    hmac_secret = config.webhook_hmac_secret
+    stop_event: threading.Event,
+    *,
+    last_event_id: str | None = None,
+    transport: httpx.BaseTransport | None = None,
+    once: bool = False,
+    on_client_ready: Callable[[httpx.Client | None], None] | None = None,
+) -> tuple[str | None, bool]:
+    """Connect once to `/api/v1/stream?boards=*&mentions_only=true&client=admin-bot/0.8` and enqueue wakes."""
+    headers: dict[str, str] = {
+        "Authorization": f"Bearer {config.board_token}",
+        "Accept": "text/event-stream",
+    }
+    if last_event_id is not None:
+        headers["Last-Event-ID"] = last_event_id
 
-    class AdminWebhookHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            logger.info("%s - %s", self.client_address[0], format % args)
+    params: dict[str, str] = {
+        "boards": "*",
+        "mentions_only": "true",
+        "client": SSE_CLIENT_ID,
+    }
+    if once:
+        params["once"] = "true"
 
-        def _send_json(self, status: int, body: dict[str, Any]) -> None:
-            raw = json.dumps(body).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+    timeout = httpx.Timeout(connect=10.0, read=SSE_READ_TIMEOUT_S, write=10.0, pool=10.0)
+    kwargs: dict[str, Any] = {
+        "base_url": config.board_url.rstrip("/"),
+        "timeout": timeout,
+    }
+    if transport is not None:
+        kwargs["transport"] = transport
 
-        def do_GET(self) -> None:  # noqa: N802
-            if self.path.split("?", 1)[0] == "/healthz":
-                ollama_ok: bool | None = None
-                ollama_detail = "disabled"
-                if ollama is not None:
-                    ollama_ok, ollama_detail = ollama.health_check()
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "status": "ok",
-                        "handle": config.handle,
-                        "ollama_ok": ollama_ok,
-                        "ollama_detail": ollama_detail,
-                    },
-                )
-                return
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+    cur_event_id = last_event_id
+    saw_connected = False
+    parser = _AdminSSEParser()
 
-        def do_POST(self) -> None:  # noqa: N802
-            if self.path.split("?", 1)[0] != "/webhook":
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
-                return
-            try:
-                content_length = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_content_length"})
-                return
-            if content_length < 0 or content_length > 262_144:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_payload_size"})
-                return
+    with httpx.Client(**kwargs) as client:
+        if on_client_ready is not None:
+            on_client_ready(client)
+        try:
+            if stop_event.is_set():
+                return cur_event_id, saw_connected
+            with client.stream("GET", "/api/v1/stream", params=params, headers=headers) as resp:
+                if resp.status_code != 200:
+                    snippet = resp.read().decode("utf-8", errors="replace")[:200]
+                    logger.warning("Admin-bot SSE returned HTTP %s: %s", resp.status_code, snippet)
+                    return cur_event_id, False
 
-            raw_body = self.rfile.read(content_length)
-            auth_header = (self.headers.get("Authorization") or "").strip()
-            if not expected_auth or not hmac.compare_digest(auth_header, expected_auth):
-                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid_authorization"})
-                return
+                for raw_line in resp.iter_lines():
+                    if stop_event.is_set():
+                        break
+                    parsed_frame = parser.feed_line(raw_line)
+                    if parsed_frame is None:
+                        continue
+                    ev_type, raw_data, ev_id = parsed_frame
+                    if ev_id:
+                        cur_event_id = ev_id
+                    try:
+                        payload = json.loads(raw_data)
+                    except json.JSONDecodeError:
+                        logger.warning("Ignoring malformed SSE JSON in admin-bot")
+                        continue
+                    if not isinstance(payload, dict):
+                        continue
 
-            if not hmac_secret or not verify_nudge_signature(
-                hmac_secret,
-                timestamp_header=self.headers.get("X-Board-Timestamp") or "",
-                signature_header=self.headers.get("X-Board-Signature") or "",
-                raw_body=raw_body,
-            ):
-                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid_signature"})
-                return
+                    resolved_type = ev_type or str(payload.get("event", ""))
+                    if resolved_type == "stream.connected":
+                        saw_connected = True
+                        logger.info("Admin-bot SSE connected as @%s (event_id=%s)", config.handle, cur_event_id)
+                        continue
+                    if resolved_type in ("board.activity", "board.catchup"):
+                        board = str(payload.get("board", "*")).strip().lower() or "*"
+                        work_q.put(board)
+        finally:
+            if on_client_ready is not None:
+                on_client_ready(None)
 
-            try:
-                payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
-                return
-
-            board = str(payload.get("board", "*")).strip().lower() or "*"
-            work_q.put(board)
-            self._send_json(HTTPStatus.OK, {"ok": True})
-
-    return AdminWebhookHandler
-
-
-class _ReusableHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
-    daemon_threads = True
+    return cur_event_id, saw_connected
 
 
 def run_once(
@@ -1295,7 +1304,6 @@ def run_once(
     )
     try:
         proc = AdminBotProcessor(config, b_client, o_parser)
-        proc.heal_own_subscription()
         return proc.poll_all_boards()
     finally:
         if owns_board:
@@ -1304,20 +1312,59 @@ def run_once(
             o_parser.close()
 
 
-def run_admin_bot(config: AdminBotConfig) -> int:
-    """Run the loopback webhook server, worker queue, and periodic recovery poll loop."""
+def run_admin_bot(
+    config: AdminBotConfig,
+    *,
+    stop_event: threading.Event | None = None,
+    board_client: AdminBotClient | None = None,
+    ollama_parser: OllamaIntentParser | None = None,
+    sse_transport: httpx.BaseTransport | None = None,
+    backoff_base_s: float = SSE_BACKOFF_BASE_S,
+    backoff_max_s: float = SSE_BACKOFF_MAX_S,
+) -> int:
+    """Run the outbound SSE listener, deterministic worker queue, and safety periodic poll loop."""
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [board-admin] %(levelname)s %(message)s",
         stream=sys.stderr,
     )
-    board_client = AdminBotClient(config.board_url, config.board_token)
-    ollama = OllamaIntentParser(config.ollama_url, config.ollama_model) if config.ollama_url else None
-    processor = AdminBotProcessor(config, board_client, ollama)
+    owns_board = board_client is None
+    owns_ollama = ollama_parser is None and bool(config.ollama_url)
+    active_board = board_client or AdminBotClient(config.board_url, config.board_token)
+    ollama = ollama_parser or (
+        OllamaIntentParser(config.ollama_url, config.ollama_model) if config.ollama_url else None
+    )
+    processor = AdminBotProcessor(config, active_board, ollama)
 
     work_q: queue.Queue[str | None] = queue.Queue()
-    stop_event = threading.Event()
+    active_stop = stop_event or threading.Event()
     poll_lock = threading.Lock()
+    sse_client_lock = threading.Lock()
+    active_sse_client: list[httpx.Client | None] = [None]
+
+    def _set_sse_client(client: httpx.Client | None) -> None:
+        should_close = False
+        with sse_client_lock:
+            if client is not None and active_stop.is_set():
+                active_sse_client[0] = None
+                should_close = True
+            else:
+                active_sse_client[0] = client
+        if should_close and client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def _close_sse_client() -> None:
+        with sse_client_lock:
+            client = active_sse_client[0]
+            active_sse_client[0] = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
 
     def _worker() -> None:
         while True:
@@ -1337,42 +1384,70 @@ def run_admin_bot(config: AdminBotConfig) -> int:
                 work_q.task_done()
 
     def _poller() -> None:
-        while not stop_event.is_set():
+        while not active_stop.is_set():
             try:
                 with poll_lock:
-                    processor.heal_own_subscription()
                     processor.poll_all_boards()
             except Exception as exc:
                 logger.warning("Periodic admin bot sweep failed: %s", exc)
-            stop_event.wait(config.poll_interval_s)
+            active_stop.wait(config.poll_interval_s)
 
-    host, port = config.parse_webhook_bind()
-    handler_cls = _make_webhook_handler(config, ollama, work_q)
-    server = _ReusableHTTPServer((host, port), handler_cls)
+    def _sse_listener() -> None:
+        last_event_id: str | None = None
+        attempt = 0
+        while not active_stop.is_set():
+            saw_connected = False
+            try:
+                last_event_id, saw_connected = _consume_sse_stream(
+                    config,
+                    work_q,
+                    active_stop,
+                    last_event_id=last_event_id,
+                    transport=sse_transport,
+                    on_client_ready=_set_sse_client,
+                )
+            except Exception as exc:
+                if not active_stop.is_set():
+                    logger.warning("Admin-bot SSE stream dropped: %s", exc)
+            if active_stop.is_set():
+                return
+            attempt = 1 if saw_connected else (attempt + 1)
+            delay = min(backoff_max_s, backoff_base_s * (2 ** max(0, attempt - 1))) * random.uniform(0.75, 1.25)
+            logger.info("Reconnecting admin-bot SSE in %.2fs (last_event_id=%s)", delay, last_event_id)
+            active_stop.wait(delay)
 
-    def _shutdown(signum: int, _frame: Any) -> None:
-        logger.info("Received signal %s; shutting down", signum)
-        stop_event.set()
-        threading.Thread(target=server.shutdown, daemon=True).start()
+    if stop_event is None and threading.current_thread() is threading.main_thread():
+        def _shutdown(_signum: int, _frame: Any) -> None:
+            active_stop.set()
 
-    signal.signal(signal.SIGTERM, _shutdown)
-    signal.signal(signal.SIGINT, _shutdown)
+        signal.signal(signal.SIGTERM, _shutdown)
+        signal.signal(signal.SIGINT, _shutdown)
 
-    worker_t = threading.Thread(target=_worker, daemon=True)
-    poller_t = threading.Thread(target=_poller, daemon=True)
+    worker_t = threading.Thread(target=_worker, name="admin-bot-worker", daemon=True)
+    poller_t = threading.Thread(target=_poller, name="admin-bot-poller", daemon=True)
+    sse_t = threading.Thread(target=_sse_listener, name="admin-bot-sse", daemon=True)
     worker_t.start()
     poller_t.start()
+    sse_t.start()
 
-    logger.info("Listening on http://%s:%s as @%s", host, port, config.handle)
+    logger.info(
+        "Started outbound SSE admin-bot as @%s -> %s/api/v1/stream (poll_interval=%.0fs)",
+        config.handle,
+        config.board_url,
+        config.poll_interval_s,
+    )
     try:
-        server.serve_forever()
+        while not active_stop.is_set():
+            active_stop.wait(1.0)
     finally:
-        stop_event.set()
-        server.server_close()
+        active_stop.set()
+        _close_sse_client()
         work_q.put(None)
         worker_t.join(timeout=5.0)
+        sse_t.join(timeout=3.0)
         poller_t.join(timeout=2.0)
-        board_client.close()
-        if ollama is not None:
+        if owns_board:
+            active_board.close()
+        if owns_ollama and ollama is not None:
             ollama.close()
     return 0

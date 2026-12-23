@@ -44,6 +44,7 @@ from agent_board.store import boards as boards_store
 from agent_board.store import principals as principals_store
 
 _PH = PasswordHasher()
+MAX_ROLE_SUMMARY_CHARS = 160
 
 
 class RateLimiter:
@@ -536,8 +537,10 @@ def set_principal_disabled(services: AppServices, ctx: AuthContext, *, handle: s
         row = principals_store.get_principal_by_handle(conn, clean_handle)
         if row is None:
             raise NotFoundError(f"Principal '{clean_handle}' not found")
+        principal_id = str(row["id"])
         disabled_at = utc_now_iso() if disabled else None
-        principals_store.update_principal_disabled(conn, row["id"], disabled_at)
+        principals_store.update_principal_disabled(conn, principal_id, disabled_at)
+        boards_store.bump_roster_version_for_principal(conn, principal_id)
         record_audit(
             conn,
             ctx=ctx,
@@ -545,7 +548,11 @@ def set_principal_disabled(services: AppServices, ctx: AuthContext, *, handle: s
             ok=True,
             target=clean_handle,
         )
-        return _principal_to_dict(principals_store.get_principal_by_id(conn, row["id"]))
+        if disabled:
+            services.db.after_commit(
+                lambda _pid=principal_id: services.event_bus.disconnect_principal(_pid)
+            )
+        return _principal_to_dict(principals_store.get_principal_by_id(conn, principal_id))
 
 
 def set_principal_tags(
@@ -566,6 +573,7 @@ def set_principal_tags(
         if row is None:
             raise NotFoundError(f"Principal '{clean_handle}' not found")
         principals_store.update_principal_tags(conn, row["id"], json.dumps(clean_tags))
+        boards_store.bump_roster_version_for_principal(conn, row["id"])
         record_audit(
             conn,
             ctx=ctx,
@@ -573,6 +581,48 @@ def set_principal_tags(
             ok=True,
             target=clean_handle,
             detail={"tags": clean_tags},
+        )
+        updated = principals_store.get_principal_by_id(conn, row["id"])
+        assert updated is not None
+        return _principal_to_dict(updated)
+
+
+def set_principal_role_summary(
+    services: AppServices,
+    ctx: AuthContext,
+    *,
+    handle: str,
+    role_summary: str,
+) -> dict[str, Any]:
+    """Update a principal's concise role summary (callable by server owner or the principal themselves)."""
+    clean_handle = handle.strip().lstrip("@").lower()
+    if not clean_handle or clean_handle == "system":
+        raise ValidationError("Cannot modify system principal")
+    if clean_handle != ctx.handle:
+        if not ctx.has_server_owner_privilege:
+            raise PermissionDeniedError("Only the server owner can update another principal's role_summary")
+    elif not ctx.has_server_owner_privilege and ctx.max_role == "readonly":
+        raise PermissionDeniedError("Readonly tokens cannot modify profile")
+
+    raw_summary = (role_summary or "").strip()
+    scrubbed, _ = services.redactor.scrub_text(raw_summary)
+    clean_summary = " ".join(scrubbed.split())
+    if len(clean_summary) > MAX_ROLE_SUMMARY_CHARS:
+        raise ValidationError(f"role_summary must be <= {MAX_ROLE_SUMMARY_CHARS} characters")
+
+    with services.db.write_tx() as conn:
+        row = principals_store.get_principal_by_handle(conn, clean_handle)
+        if row is None or row["kind"] == "system":
+            raise NotFoundError(f"Principal '{clean_handle}' not found")
+        principals_store.update_principal_role_summary(conn, row["id"], clean_summary)
+        boards_store.bump_roster_version_for_principal(conn, row["id"])
+        record_audit(
+            conn,
+            ctx=ctx,
+            action="principal.role_summary",
+            ok=True,
+            target=clean_handle,
+            detail={"role_summary": clean_summary},
         )
         updated = principals_store.get_principal_by_id(conn, row["id"])
         assert updated is not None
@@ -614,6 +664,7 @@ def rename_principal(
             handle=target_handle,
             display_name=target_display,
         )
+        boards_store.bump_roster_version_for_principal(conn, row["id"])
         record_audit(
             conn,
             ctx=ctx,
@@ -723,6 +774,7 @@ def revoke_token(services: AppServices, ctx: AuthContext, *, token_id: str) -> d
         if changed == 0:
             raise NotFoundError(f"Active token '{token_id}' not found")
         record_audit(conn, ctx=ctx, action="token.revoke", ok=True, target=token_id)
+        services.db.after_commit(lambda _tid=token_id: services.event_bus.disconnect_token(_tid))
     return {"id": token_id, "revoked_at": now_iso}
 
 
@@ -747,6 +799,7 @@ def set_membership(
         principal = principals_store.get_principal_by_handle(conn, principal_handle.strip().lower())
         if principal is None or principal["kind"] == "system":
             raise NotFoundError(f"Principal '{principal_handle}' not found")
+        existing = boards_store.get_membership(conn, board["id"], principal["id"])
         boards_store.upsert_membership(
             conn,
             board_id=board["id"],
@@ -754,6 +807,8 @@ def set_membership(
             role=role,
             created_at=now_iso,
         )
+        if existing is None or existing["role"] != role:
+            boards_store.bump_roster_version(conn, board["id"])
         if ctx.has_server_owner_privilege and principal["kind"] == "agent" and not bool(principal["is_server_owner"]):
             principals_store.sync_agent_token_board_scopes(
                 conn, principal_id=principal["id"], add_slug=board["slug"]
@@ -791,6 +846,7 @@ def remove_membership(
         deleted = boards_store.delete_membership(conn, board["id"], principal["id"])
         if deleted == 0:
             raise NotFoundError("Membership not found")
+        boards_store.bump_roster_version(conn, board["id"])
         if principal["kind"] == "agent" and not bool(principal["is_server_owner"]):
             principals_store.sync_agent_token_board_scopes(
                 conn, principal_id=principal["id"], remove_slug=board["slug"]
@@ -827,7 +883,9 @@ def list_audit_logs(services: AppServices, ctx: AuthContext, *, limit: int = 200
 
 
 def _principal_to_dict(row: sqlite3.Row) -> dict[str, Any]:
-    tags_raw = row["tags"] if "tags" in row.keys() and row["tags"] else "[]"
+    keys = set(row.keys())
+    tags_raw = row["tags"] if "tags" in keys and row["tags"] else "[]"
+    role_summary = row["role_summary"] if "role_summary" in keys and row["role_summary"] else ""
     return {
         "id": row["id"],
         "handle": row["handle"],
@@ -835,6 +893,7 @@ def _principal_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "display_name": row["display_name"],
         "is_server_owner": bool(row["is_server_owner"]),
         "tags": json.loads(tags_raw),
+        "role_summary": str(role_summary),
         "created_at": row["created_at"],
         "disabled_at": row["disabled_at"],
     }

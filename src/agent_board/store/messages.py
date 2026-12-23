@@ -128,6 +128,20 @@ def get_message_by_id(conn: sqlite3.Connection, message_id: str) -> sqlite3.Row 
     ).fetchone()
 
 
+def get_message_by_seq(conn: sqlite3.Connection, board_id: str, seq: int) -> sqlite3.Row | None:
+    return conn.execute(
+        """
+        SELECT m.*, p.handle AS author_handle, b.slug AS board_slug, t.title AS thread_title
+        FROM messages m
+        JOIN principals p ON p.id = m.author_id
+        JOIN boards b ON b.id = m.board_id
+        JOIN threads t ON t.id = m.thread_id
+        WHERE m.board_id = ? AND m.seq = ?
+        """,
+        (board_id, seq),
+    ).fetchone()
+
+
 def get_latest_message_for_root(conn: sqlite3.Connection, root_id: str) -> sqlite3.Row | None:
     return conn.execute(
         """

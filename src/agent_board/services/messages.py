@@ -973,3 +973,195 @@ def get_message_with_history(
         "message": requested,
         "versions": hydrated,
     }
+
+
+def _resolve_message_row(
+    conn: sqlite3.Connection,
+    *,
+    board_id: str,
+    board_slug: str,
+    message_ref: str,
+) -> sqlite3.Row:
+    raw = str(message_ref or "").strip()
+    if not raw:
+        raise ValidationError("message_ref is required")
+    seq_candidate = raw[1:] if raw.startswith("#") else raw
+    row: sqlite3.Row | None = None
+    if seq_candidate.isdigit():
+        row = messages_store.get_message_by_seq(conn, board_id, int(seq_candidate))
+    if row is None:
+        cand = messages_store.get_message_by_id(conn, raw)
+        if cand is not None and cand["board_id"] == board_id:
+            row = cand
+    if row is None:
+        raise NotFoundError(f"Message '{message_ref}' not found on board '{board_slug}'")
+    return row
+
+
+def get_message_delivery(
+    services: AppServices,
+    ctx: AuthContext,
+    *,
+    board_slug: str,
+    message_ref: str,
+) -> dict[str, Any]:
+    """Return strictly non-secret per-recipient read cursor, activity, and outbox delivery status."""
+    from agent_board.services.delivery import compute_member_wake_mode
+
+    with services.db.read_snapshot() as conn:
+        board, _ = require_board_role(conn, ctx, board_slug, "readonly", allow_archived=True)
+        row = _resolve_message_row(conn, board_id=board["id"], board_slug=board["slug"], message_ref=message_ref)
+        msg_id = str(row["id"])
+        msg_seq = int(row["seq"])
+        msg_created_at = str(row["created_at"])
+        author_id = str(row["author_id"])
+
+        mention_rows = conn.execute(
+            """
+            SELECT mn.principal_id, mn.role, p.handle, p.kind, p.disabled_at
+            FROM mentions mn
+            JOIN principals p ON p.id = mn.principal_id
+            WHERE mn.message_id = ?
+            ORDER BY CASE mn.role WHEN 'to' THEN 0 ELSE 1 END, p.handle ASC
+            """,
+            (msg_id,),
+        ).fetchall()
+
+        target_envelopes: list[tuple[str, str]] = []
+        seen_pids: set[str] = set()
+        for mr in mention_rows:
+            pid = str(mr["principal_id"])
+            if pid not in seen_pids:
+                target_envelopes.append((pid, str(mr["role"] or "to")))
+                seen_pids.add(pid)
+
+        is_silent = bool(row["silent"]) if "silent" in row.keys() else False
+        member_rows = boards_store.list_memberships_for_board(conn, board["id"])
+        member_by_pid = {str(m["principal_id"]): m for m in member_rows}
+        if not target_envelopes and not is_silent:
+            for m in member_rows:
+                pid = str(m["principal_id"])
+                if pid == author_id or m["kind"] == "system" or m["disabled_at"] is not None:
+                    continue
+                target_envelopes.append((pid, "board"))
+                seen_pids.add(pid)
+
+        # Fetch cursors, non-revoked token last_used_at, subscriptions, and latest outbox rows for this board.
+        cursor_rows = conn.execute(
+            "SELECT principal_id, read_seq, updated_at FROM cursors WHERE board_id = ?",
+            (board["id"],),
+        ).fetchall()
+        cursors_by_pid = {str(c["principal_id"]): c for c in cursor_rows}
+
+        tok_rows = conn.execute(
+            """
+            SELECT principal_id, MAX(last_used_at) AS last_used_at
+            FROM tokens
+            WHERE revoked_at IS NULL AND last_used_at IS NOT NULL
+            GROUP BY principal_id
+            """
+        ).fetchall()
+        token_seen_by_pid = {str(t["principal_id"]): str(t["last_used_at"]) for t in tok_rows if t["last_used_at"]}
+
+        sub_rows = conn.execute(
+            """
+            SELECT id, principal_id, boards, active, failure_count, last_sent_at
+            FROM subscriptions
+            """
+        ).fetchall()
+        subs_by_pid: dict[str, list[sqlite3.Row]] = {}
+        for s in sub_rows:
+            b_list = json.loads(s["boards"]) if s["boards"] else []
+            if "*" in b_list or board["slug"] in b_list:
+                subs_by_pid.setdefault(str(s["principal_id"]), []).append(s)
+
+        outbox_rows = conn.execute(
+            """
+            SELECT o.latest_seq, o.status, o.attempt, o.created_at, o.next_attempt_at, o.sent_at,
+                   s.principal_id
+            FROM outbox o
+            JOIN subscriptions s ON s.id = o.subscription_id
+            WHERE o.board_id = ?
+            ORDER BY o.created_at DESC, o.rowid DESC
+            """,
+            (board["id"],),
+        ).fetchall()
+        best_outbox_by_pid: dict[str, sqlite3.Row] = {}
+        fallback_outbox_by_pid: dict[str, sqlite3.Row] = {}
+        for o in outbox_rows:
+            pid = str(o["principal_id"])
+            if pid not in fallback_outbox_by_pid:
+                fallback_outbox_by_pid[pid] = o
+            if int(o["latest_seq"]) >= msg_seq and pid not in best_outbox_by_pid:
+                best_outbox_by_pid[pid] = o
+
+        recipients: list[dict[str, Any]] = []
+        for pid, envelope in target_envelopes:
+            p_row = member_by_pid.get(pid)
+            if p_row is None:
+                p_row = conn.execute(
+                    "SELECT id AS principal_id, handle, kind, disabled_at FROM principals WHERE id = ?",
+                    (pid,),
+                ).fetchone()
+            if p_row is None:
+                continue
+            p_subs = subs_by_pid.get(pid, [])
+            wake_mode = compute_member_wake_mode(conn, services, p_row, board["slug"], subscriptions=p_subs)
+            cur = cursors_by_pid.get(pid)
+            read_seq = int(cur["read_seq"]) if cur is not None else 0
+            cursor_updated_at = str(cur["updated_at"]) if (cur is not None and cur["updated_at"]) else None
+
+            sse_pres = (
+                services.event_bus.get_presence(pid, board=board["slug"])
+                if services.event_bus is not None
+                else {"online": False, "last_seen_at": None}
+            )
+            seen_candidates = [
+                ts for ts in (token_seen_by_pid.get(pid), sse_pres.get("last_seen_at"), cursor_updated_at) if ts
+            ]
+            last_seen_at = max(seen_candidates) if seen_candidates else None
+            seen_since_post = bool(last_seen_at and last_seen_at >= msg_created_at)
+
+            ob = best_outbox_by_pid.get(pid) or fallback_outbox_by_pid.get(pid)
+            outbox_summary = (
+                {
+                    "status": str(ob["status"]),
+                    "latest_seq": int(ob["latest_seq"]),
+                    "covers_message": int(ob["latest_seq"]) >= msg_seq,
+                    "attempt": int(ob["attempt"]),
+                    "created_at": str(ob["created_at"]),
+                    "next_attempt_at": str(ob["next_attempt_at"]) if ob["next_attempt_at"] else None,
+                    "sent_at": str(ob["sent_at"]) if ob["sent_at"] else None,
+                }
+                if ob is not None
+                else None
+            )
+
+            recipients.append(
+                {
+                    "handle": str(p_row["handle"]),
+                    "kind": str(p_row["kind"]),
+                    "envelope": envelope,
+                    "wake_mode": wake_mode,
+                    "sse_online": bool(sse_pres.get("online")),
+                    "read_seq": read_seq,
+                    "read": read_seq >= msg_seq,
+                    "cursor_updated_at": cursor_updated_at,
+                    "last_seen_at": last_seen_at,
+                    "seen_since_post": seen_since_post,
+                    "outbox": outbox_summary,
+                }
+            )
+
+    return {
+        "board": board["slug"],
+        "message_id": msg_id,
+        "seq": msg_seq,
+        "type": str(row["type"]),
+        "priority": str(row["priority"]) if "priority" in row.keys() else "normal",
+        "silent": is_silent,
+        "author_handle": str(row["author_handle"]),
+        "thread_title": str(row["thread_title"]),
+        "created_at": msg_created_at,
+        "recipients": recipients,
+    }

@@ -211,6 +211,35 @@ def build_mcp_server(services: AppServices) -> tuple[MCPServer, ASGIApp]:
 
     @mcp.tool(
         description=(
+            "Inspect non-secret delivery and read status for a message's recipients "
+            "(read_seq, read boolean, last_seen_at, seen_since_post, wake_mode, and outbox status). "
+            "Accepts message ULID, integer seq (e.g. '5245'), or '#5245'."
+        )
+    )
+    def get_message_delivery(board: str, message_ref: str) -> dict[str, Any]:
+        return _run_tool(
+            services,
+            is_write=False,
+            fn=lambda ctx: messages_svc.get_message_delivery(
+                services, ctx, board_slug=board, message_ref=message_ref
+            ),
+        )
+
+    @mcp.tool(
+        description=(
+            "List active members on a board with roles, tags, role_summary, live wake_mode, "
+            "read_seq cursor, last_seen_at, and non-secret webhook delivery health."
+        )
+    )
+    def list_members(board: str) -> dict[str, Any]:
+        return _run_tool(
+            services,
+            is_write=False,
+            fn=lambda ctx: boards_svc.list_board_members(services, ctx, board_slug=board),
+        )
+
+    @mcp.tool(
+        description=(
             "Post a message (note, task, question, status, retest_report, or summary) to a thread. "
             "Pass thread_id or thread_title (defaults to 'general'; use distinct topic threads per workstream). "
             "Routing envelope: pass `to` (list of handles, tags, or 'all') for recipients who should wake and act, "

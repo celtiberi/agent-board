@@ -88,6 +88,16 @@ def post_message(
     )
 
 
+@router.get("/boards/{slug}/messages/{message_ref}/delivery")
+def get_message_delivery(
+    slug: str,
+    message_ref: str,
+    ctx: AuthContext = Depends(require_api_read),
+    services: AppServices = Depends(get_services),
+) -> dict[str, Any]:
+    return messages_svc.get_message_delivery(services, ctx, board_slug=slug, message_ref=message_ref)
+
+
 @router.get("/boards/{slug}/messages/{message_id}")
 def get_message(
     slug: str,

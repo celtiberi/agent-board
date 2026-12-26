@@ -97,6 +97,27 @@ def test_must_change_password_enforcement_and_session_revocation(env: BoardTestE
     assert mut.status_code == 403
     assert mut.json()["error"]["code"] == "password_change_required"
 
+    # API reads & writes with ab_session are ALSO rejected 403 while must_change_password=1 (B1 regression)
+    api_get = browser_a.get("/api/v1/boards", follow_redirects=False)
+    assert api_get.status_code == 403
+    assert api_get.json()["error"]["code"] == "password_change_required"
+
+    api_post = browser_a.post(
+        "/api/v1/boards/alpha/messages",
+        headers={"X-CSRF-Token": csrf_a},
+        json={"body_md": "should be blocked before rotation"},
+        follow_redirects=False,
+    )
+    assert api_post.status_code == 403
+    assert api_post.json()["error"]["code"] == "password_change_required"
+
+    # Bearer tokens remain unaffected
+    tok_get = TestClient(app).get(
+        "/api/v1/boards",
+        headers={"Authorization": f"Bearer {env.bob_token}"},
+    )
+    assert tok_get.status_code == 200
+
     # Rotate password on Browser A using 160-char passphrase
     rot = browser_a.post(
         "/account/password",
@@ -121,10 +142,12 @@ def test_must_change_password_enforcement_and_session_revocation(env: BoardTestE
     sess_a_new = rot.cookies.get("ab_session")
     assert sess_a_new and sess_a_new != sess_a_orig
 
-    # Browser A's rotated session works across the Web UI and must_change_password is cleared
+    # Browser A's rotated session works across Web UI and /api/v1/* once must_change_password is cleared
     approvals_resp = browser_a.get("/approvals", follow_redirects=False)
     assert approvals_resp.status_code == 200
     assert "@alice" in approvals_resp.text
+    api_after = browser_a.get("/api/v1/boards", follow_redirects=False)
+    assert api_after.status_code == 200
 
     # Concurrent Browser B is immediately revoked
     r_b = browser_b.get("/approvals", follow_redirects=False)

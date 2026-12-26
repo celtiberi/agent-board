@@ -41,6 +41,11 @@ def _authenticate_api_request(
         if session_cookie:
             ctx = authenticate_session(services, session_cookie, ip=ip)
             if ctx is not None:
+                if ctx.must_change_password:
+                    raise PermissionDeniedError(
+                        "Password change required at /account before using the API",
+                        code="password_change_required",
+                    )
                 if is_write and (
                     not x_csrf_token
                     or not ctx.csrf_token

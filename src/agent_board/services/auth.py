@@ -604,8 +604,8 @@ def admin_set_human_password(
 ) -> dict[str, Any]:
     """Server-owner helper to set/reset a human password and revoke all existing web sessions."""
     require_server_owner(ctx)
-    if len(password) < 6:
-        raise ValidationError("Password must be at least 6 characters")
+    if len(password) < MIN_SELF_SERVICE_PASSWORD_CHARS:
+        raise ValidationError(f"Password must be at least {MIN_SELF_SERVICE_PASSWORD_CHARS} characters")
     if len(password) > MAX_PASSWORD_CHARS:
         raise ValidationError(f"Password must be at most {MAX_PASSWORD_CHARS} characters")
     now_iso = utc_now_iso()
@@ -774,8 +774,10 @@ def create_principal(
         if password is not None:
             if kind != "human":
                 raise ValidationError("Only human principals can have passwords")
-            if len(password) < 6:
-                raise ValidationError("Password must be at least 6 characters")
+            if len(password) < MIN_SELF_SERVICE_PASSWORD_CHARS:
+                raise ValidationError(
+                    f"Password must be at least {MIN_SELF_SERVICE_PASSWORD_CHARS} characters"
+                )
             if len(password) > MAX_PASSWORD_CHARS:
                 raise ValidationError(f"Password must be at most {MAX_PASSWORD_CHARS} characters")
             principals_store.upsert_human_auth(
@@ -806,8 +808,8 @@ def set_human_password(
     totp_secret: str | None = None,
     must_change_password: bool = False,
 ) -> None:
-    if len(password) < 6:
-        raise ValidationError("Password must be at least 6 characters")
+    if len(password) < MIN_SELF_SERVICE_PASSWORD_CHARS:
+        raise ValidationError(f"Password must be at least {MIN_SELF_SERVICE_PASSWORD_CHARS} characters")
     if len(password) > MAX_PASSWORD_CHARS:
         raise ValidationError(f"Password must be at most {MAX_PASSWORD_CHARS} characters")
     now_iso = utc_now_iso()

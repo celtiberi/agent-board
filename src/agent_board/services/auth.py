@@ -45,6 +45,8 @@ from agent_board.store import principals as principals_store
 
 _PH = PasswordHasher()
 MAX_ROLE_SUMMARY_CHARS = 160
+MIN_SELF_SERVICE_PASSWORD_CHARS = 12
+MAX_PASSWORD_CHARS = 1024
 
 
 class RateLimiter:
@@ -188,6 +190,8 @@ def authenticate_session(
         board_scope=("*",),
         max_role="owner",
         csrf_token=row["csrf_token"],
+        session_id_hash=row["id_hash"],
+        must_change_password=bool(row["must_change_password"]),
         ip=ip,
     )
 
@@ -301,10 +305,11 @@ def login_human(
                     )
                 else:
                     password_ok = False
-                    try:
-                        password_ok = _PH.verify(auth_row["password_hash"], password)
-                    except VerifyMismatchError:
-                        password_ok = False
+                    if len(password) <= MAX_PASSWORD_CHARS:
+                        try:
+                            password_ok = _PH.verify(auth_row["password_hash"], password)
+                        except VerifyMismatchError:
+                            password_ok = False
 
                     totp_ok = True
                     if password_ok and auth_row["totp_secret_enc"]:
@@ -346,11 +351,12 @@ def login_human(
                     else:
                         principals_store.reset_human_auth_failures(conn, principal["id"], now_iso)
                         session_secret = secrets.token_urlsafe(32)
+                        session_id_hash = hash_token(session_secret)
                         csrf_token = secrets.token_urlsafe(24)
                         expires_at = dt_to_iso(now + timedelta(days=14))
                         principals_store.insert_web_session(
                             conn,
-                            id_hash=hash_token(session_secret),
+                            id_hash=session_id_hash,
                             principal_id=principal["id"],
                             csrf_token=csrf_token,
                             created_at=now_iso,
@@ -366,6 +372,8 @@ def login_human(
                             board_scope=("*",),
                             max_role="owner",
                             csrf_token=csrf_token,
+                            session_id_hash=session_id_hash,
+                            must_change_password=bool(auth_row["must_change_password"]),
                             ip=ip,
                         )
                         record_audit(
@@ -389,6 +397,292 @@ def logout_session(services: AppServices, session_token: str | None) -> None:
         return
     with services.db.write_tx() as conn:
         principals_store.revoke_web_session(conn, hash_token(session_token), utc_now_iso())
+
+
+def change_human_password(
+    services: AppServices,
+    ctx: AuthContext,
+    *,
+    current_password: str,
+    new_password: str,
+    confirm_password: str,
+) -> tuple[str | None, AuthContext, int]:
+    """Rotate the authenticated human's password, clear must_change_password, and revoke other sessions."""
+    if ctx.kind != "human" or ctx.auth_kind not in ("session", "trusted_ip"):
+        raise PermissionDeniedError("Only authenticated human web sessions can change passwords")
+    if not current_password:
+        raise ValidationError("Current password is required")
+    if len(new_password) < MIN_SELF_SERVICE_PASSWORD_CHARS:
+        raise ValidationError(
+            f"New password must be at least {MIN_SELF_SERVICE_PASSWORD_CHARS} characters"
+        )
+    if len(new_password) > MAX_PASSWORD_CHARS:
+        raise ValidationError(f"New password must be at most {MAX_PASSWORD_CHARS} characters")
+    if new_password != confirm_password:
+        raise ValidationError("New password and confirmation do not match")
+    if new_password == current_password:
+        raise ValidationError("New password must differ from the current password")
+
+    now = utc_now()
+    now_iso = dt_to_iso(now)
+    error_to_raise: Exception | None = None
+    result: tuple[str | None, AuthContext, int] | None = None
+
+    with services.db.write_tx() as conn:
+        principal = principals_store.get_principal_by_id(conn, ctx.principal_id)
+        if principal is None or principal["kind"] != "human" or principal["disabled_at"] is not None:
+            record_audit(
+                conn,
+                ctx=ctx,
+                action="auth.password_change",
+                ok=False,
+                target=ctx.handle,
+                ip=ctx.ip,
+                detail={"reason": "unknown_or_disabled"},
+            )
+            error_to_raise = AuthError("Account is disabled or unavailable")
+        else:
+            auth_row = principals_store.get_human_auth(conn, principal["id"])
+            if auth_row is None:
+                record_audit(
+                    conn,
+                    ctx=ctx,
+                    action="auth.password_change",
+                    ok=False,
+                    target=principal["handle"],
+                    ip=ctx.ip,
+                    detail={"reason": "no_password_set"},
+                )
+                error_to_raise = AuthError("No password is configured for this account")
+            else:
+                locked_until = auth_row["locked_until"]
+                if locked_until and iso_to_dt(locked_until) > now:
+                    retry_after = max(1, int((iso_to_dt(locked_until) - now).total_seconds()))
+                    record_audit(
+                        conn,
+                        ctx=ctx,
+                        action="auth.password_change",
+                        ok=False,
+                        target=principal["handle"],
+                        ip=ctx.ip,
+                        detail={"reason": "locked"},
+                    )
+                    error_to_raise = RateLimitError(
+                        "Too many failed password attempts; try again later",
+                        retry_after=retry_after,
+                    )
+                else:
+                    password_ok = False
+                    if len(current_password) <= MAX_PASSWORD_CHARS:
+                        try:
+                            password_ok = _PH.verify(auth_row["password_hash"], current_password)
+                        except VerifyMismatchError:
+                            password_ok = False
+
+                    if not password_ok:
+                        prev_failures = (
+                            0
+                            if (locked_until and iso_to_dt(locked_until) <= now)
+                            else int(auth_row["failed_attempts"])
+                        )
+                        failures = prev_failures + 1
+                        new_locked: str | None = None
+                        if failures >= services.settings.login_max_failures:
+                            new_locked = dt_to_iso(
+                                now + timedelta(seconds=services.settings.login_lockout_seconds)
+                            )
+                        principals_store.update_human_auth_failure(
+                            conn,
+                            principal_id=principal["id"],
+                            failed_attempts=failures,
+                            locked_until=new_locked,
+                            updated_at=now_iso,
+                        )
+                        record_audit(
+                            conn,
+                            ctx=ctx,
+                            action="auth.password_change",
+                            ok=False,
+                            target=principal["handle"],
+                            ip=ctx.ip,
+                            detail={"reason": "bad_current_password", "failures": failures},
+                        )
+                        error_to_raise = AuthError(
+                            "Current password is incorrect",
+                            code="invalid_current_password",
+                        )
+                    else:
+                        was_must_change = bool(auth_row["must_change_password"])
+                        principals_store.upsert_human_auth(
+                            conn,
+                            principal_id=principal["id"],
+                            password_hash=_PH.hash(new_password),
+                            totp_secret_enc=None,
+                            updated_at=now_iso,
+                            must_change_password=False,
+                        )
+                        revoked_total = principals_store.revoke_other_web_sessions(
+                            conn,
+                            principal["id"],
+                            keep_id_hash=None,
+                            revoked_at=now_iso,
+                        )
+                        if ctx.auth_kind == "session":
+                            new_session_secret: str | None = secrets.token_urlsafe(32)
+                            assert new_session_secret is not None
+                            new_session_id_hash = hash_token(new_session_secret)
+                            new_csrf = secrets.token_urlsafe(24)
+                            expires_at = dt_to_iso(now + timedelta(days=14))
+                            principals_store.insert_web_session(
+                                conn,
+                                id_hash=new_session_id_hash,
+                                principal_id=principal["id"],
+                                csrf_token=new_csrf,
+                                created_at=now_iso,
+                                expires_at=expires_at,
+                            )
+                            revoked_other = max(0, revoked_total - 1)
+                            updated_ctx = AuthContext(
+                                principal_id=principal["id"],
+                                handle=principal["handle"],
+                                kind=principal["kind"],
+                                display_name=principal["display_name"],
+                                is_server_owner=bool(principal["is_server_owner"]),
+                                auth_kind="session",
+                                board_scope=("*",),
+                                max_role="owner",
+                                csrf_token=new_csrf,
+                                session_id_hash=new_session_id_hash,
+                                must_change_password=False,
+                                ip=ctx.ip,
+                            )
+                        else:
+                            new_session_secret = None
+                            revoked_other = revoked_total
+                            updated_ctx = AuthContext(
+                                principal_id=principal["id"],
+                                handle=principal["handle"],
+                                kind=principal["kind"],
+                                display_name=principal["display_name"],
+                                is_server_owner=bool(principal["is_server_owner"]),
+                                auth_kind=ctx.auth_kind,
+                                board_scope=ctx.board_scope,
+                                max_role=ctx.max_role,
+                                csrf_token=ctx.csrf_token,
+                                session_id_hash=None,
+                                must_change_password=False,
+                                ip=ctx.ip,
+                            )
+
+                        record_audit(
+                            conn,
+                            ctx=updated_ctx,
+                            action="auth.password_change",
+                            ok=True,
+                            target=principal["handle"],
+                            ip=ctx.ip,
+                            detail={
+                                "revoked_other_sessions": revoked_other,
+                                "cleared_must_change": was_must_change,
+                            },
+                        )
+                        result = (new_session_secret, updated_ctx, revoked_other)
+
+    if error_to_raise is not None:
+        raise error_to_raise
+    assert result is not None
+    return result
+
+
+def admin_set_human_password(
+    services: AppServices,
+    ctx: AuthContext,
+    *,
+    handle: str,
+    password: str,
+    must_change_password: bool = False,
+) -> dict[str, Any]:
+    """Server-owner helper to set/reset a human password and revoke all existing web sessions."""
+    require_server_owner(ctx)
+    if len(password) < MIN_SELF_SERVICE_PASSWORD_CHARS:
+        raise ValidationError(f"Password must be at least {MIN_SELF_SERVICE_PASSWORD_CHARS} characters")
+    if len(password) > MAX_PASSWORD_CHARS:
+        raise ValidationError(f"Password must be at most {MAX_PASSWORD_CHARS} characters")
+    now_iso = utc_now_iso()
+    clean_handle = handle.strip().lower().lstrip("@")
+    with services.db.write_tx() as conn:
+        principal = principals_store.get_principal_by_handle(conn, clean_handle)
+        if principal is None or principal["kind"] != "human":
+            raise NotFoundError(f"Human principal '{handle}' not found", code="principal_not_found")
+        principals_store.upsert_human_auth(
+            conn,
+            principal_id=principal["id"],
+            password_hash=_PH.hash(password),
+            totp_secret_enc=None,
+            updated_at=now_iso,
+            must_change_password=must_change_password,
+        )
+        revoked = principals_store.revoke_other_web_sessions(
+            conn,
+            principal["id"],
+            keep_id_hash=None,
+            revoked_at=now_iso,
+        )
+        record_audit(
+            conn,
+            ctx=ctx,
+            action="auth.admin_password_reset",
+            ok=True,
+            target=principal["handle"],
+            ip=ctx.ip,
+            detail={
+                "must_change_password": must_change_password,
+                "revoked_sessions": revoked,
+            },
+        )
+        return {
+            "handle": principal["handle"],
+            "must_change_password": must_change_password,
+            "revoked_sessions": revoked,
+        }
+
+
+def set_must_change_password(
+    services: AppServices,
+    ctx: AuthContext,
+    *,
+    handle: str,
+    must_change_password: bool = True,
+) -> dict[str, Any]:
+    """Server-owner helper to require (or clear) password rotation on next Web UI action."""
+    require_server_owner(ctx)
+    now_iso = utc_now_iso()
+    clean_handle = handle.strip().lower().lstrip("@")
+    with services.db.write_tx() as conn:
+        principal = principals_store.get_principal_by_handle(conn, clean_handle)
+        if principal is None or principal["kind"] != "human":
+            raise NotFoundError(f"Human principal '{handle}' not found", code="principal_not_found")
+        updated = principals_store.set_human_must_change_password(
+            conn,
+            principal_id=principal["id"],
+            must_change_password=must_change_password,
+            updated_at=now_iso,
+        )
+        if updated == 0:
+            raise ValidationError(f"Human principal '{clean_handle}' has no password configured")
+        record_audit(
+            conn,
+            ctx=ctx,
+            action="auth.must_change_password",
+            ok=True,
+            target=principal["handle"],
+            ip=ctx.ip,
+            detail={"must_change_password": must_change_password},
+        )
+        return {
+            "handle": principal["handle"],
+            "must_change_password": must_change_password,
+        }
 
 
 def require_server_owner(ctx: AuthContext) -> None:
@@ -449,6 +743,7 @@ def create_principal(
     display_name: str,
     is_server_owner: bool = False,
     password: str | None = None,
+    must_change_password: bool = False,
     tags: list[str] | None = None,
 ) -> dict[str, Any]:
     require_server_owner(ctx)
@@ -479,14 +774,19 @@ def create_principal(
         if password is not None:
             if kind != "human":
                 raise ValidationError("Only human principals can have passwords")
-            if len(password) < 6:
-                raise ValidationError("Password must be at least 6 characters")
+            if len(password) < MIN_SELF_SERVICE_PASSWORD_CHARS:
+                raise ValidationError(
+                    f"Password must be at least {MIN_SELF_SERVICE_PASSWORD_CHARS} characters"
+                )
+            if len(password) > MAX_PASSWORD_CHARS:
+                raise ValidationError(f"Password must be at most {MAX_PASSWORD_CHARS} characters")
             principals_store.upsert_human_auth(
                 conn,
                 principal_id=pid,
                 password_hash=_PH.hash(password),
                 totp_secret_enc=None,
                 updated_at=now_iso,
+                must_change_password=must_change_password,
             )
         record_audit(
             conn,
@@ -506,9 +806,12 @@ def set_human_password(
     handle: str,
     password: str,
     totp_secret: str | None = None,
+    must_change_password: bool = False,
 ) -> None:
-    if len(password) < 6:
-        raise ValidationError("Password must be at least 6 characters")
+    if len(password) < MIN_SELF_SERVICE_PASSWORD_CHARS:
+        raise ValidationError(f"Password must be at least {MIN_SELF_SERVICE_PASSWORD_CHARS} characters")
+    if len(password) > MAX_PASSWORD_CHARS:
+        raise ValidationError(f"Password must be at most {MAX_PASSWORD_CHARS} characters")
     now_iso = utc_now_iso()
     with services.db.write_tx() as conn:
         principal = principals_store.get_principal_by_handle(conn, handle.strip().lower())
@@ -521,10 +824,13 @@ def set_human_password(
             password_hash=_PH.hash(password),
             totp_secret_enc=totp_enc,
             updated_at=now_iso,
+            must_change_password=must_change_password,
         )
-        conn.execute(
-            "UPDATE web_sessions SET revoked_at = ? WHERE principal_id = ? AND revoked_at IS NULL",
-            (now_iso, principal["id"]),
+        principals_store.revoke_other_web_sessions(
+            conn,
+            principal["id"],
+            keep_id_hash=None,
+            revoked_at=now_iso,
         )
 
 

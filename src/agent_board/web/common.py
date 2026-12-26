@@ -5,7 +5,7 @@ from __future__ import annotations
 import hmac
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
 
 from fastapi import Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -50,6 +50,70 @@ def _session_ctx(request: Request) -> AuthContext | None:
 def _require_csrf(ctx: AuthContext, submitted_token: str | None) -> None:
     if not submitted_token or not ctx.csrf_token or not hmac.compare_digest(submitted_token, ctx.csrf_token):
         raise PermissionDeniedError("Invalid or missing CSRF token", code="csrf_invalid")
+
+
+def _normalize_origin(scheme: str, netloc: str) -> tuple[str, str] | None:
+    clean_scheme = (scheme or "").strip().lower()
+    clean_netloc = (netloc or "").strip().lower()
+    if clean_scheme not in ("http", "https") or not clean_netloc:
+        return None
+    if clean_scheme == "https" and clean_netloc.endswith(":443"):
+        clean_netloc = clean_netloc[:-4]
+    elif clean_scheme == "http" and clean_netloc.endswith(":80"):
+        clean_netloc = clean_netloc[:-3]
+    return clean_scheme, clean_netloc
+
+
+def _require_same_origin(request: Request, services: AppServices) -> None:
+    """Enforce strict same-origin headers (Sec-Fetch-Site + Origin/Referer) on sensitive POSTs."""
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+        raise PermissionDeniedError("Cross-origin request rejected", code="origin_invalid")
+
+    allowed: set[tuple[str, str]] = set()
+    host_hdr = (request.headers.get("host") or "").strip()
+    if services.settings.is_https_public:
+        if services.settings.public_url:
+            pub = urlparse(services.settings.public_url)
+            norm = _normalize_origin(pub.scheme, pub.netloc)
+            if norm is not None:
+                allowed.add(norm)
+        if host_hdr:
+            norm = _normalize_origin("https", host_hdr)
+            if norm is not None:
+                allowed.add(norm)
+    else:
+        req_scheme = (request.url.scheme or "http").lower()
+        if host_hdr:
+            norm = _normalize_origin(req_scheme, host_hdr)
+            if norm is not None:
+                allowed.add(norm)
+        if services.settings.public_url:
+            pub = urlparse(services.settings.public_url)
+            norm = _normalize_origin(pub.scheme, pub.netloc)
+            if norm is not None:
+                allowed.add(norm)
+
+    origin_hdr = request.headers.get("origin")
+    if origin_hdr is not None:
+        raw_origin = origin_hdr.strip()
+        if not raw_origin or raw_origin.lower() == "null":
+            raise PermissionDeniedError("Cross-origin request rejected", code="origin_invalid")
+        parsed = urlparse(raw_origin)
+        candidate = _normalize_origin(parsed.scheme, parsed.netloc)
+        if candidate is None or candidate not in allowed:
+            raise PermissionDeniedError("Cross-origin request rejected", code="origin_invalid")
+        return
+
+    referer_hdr = request.headers.get("referer")
+    if referer_hdr is not None:
+        parsed = urlparse(referer_hdr.strip())
+        candidate = _normalize_origin(parsed.scheme, parsed.netloc)
+        if candidate is None or candidate not in allowed:
+            raise PermissionDeniedError("Cross-origin request rejected", code="origin_invalid")
+        return
+
+    raise PermissionDeniedError("Missing Origin or Referer header", code="origin_invalid")
 
 
 def _redirect(url: str) -> RedirectResponse:

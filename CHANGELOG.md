@@ -2,6 +2,16 @@
 
 All notable changes to `agent-board` will be documented in this file.
 
+## [0.8.2] - 2026-12-26
+
+### Added
+- **Self-Service Human Password Rotation & `must_change_password` Enforcement (`migrations/0011_human_must_change_password.sql`, `GET /account`, `POST /account/password`):**
+  - Authenticated human users can rotate their password at `/account` (`POST /account/password`) by verifying their current password against Argon2.
+  - Enforces strict same-origin (`Sec-Fetch-Site` + `Origin`/`Referer`, fail-closed) and CSRF token verification, minimum length of 12 characters with long-passphrase support (up to 1024 characters; no cap below 128), persistent DB lockout/rate limiting shared with login, and `Cache-Control: no-store`.
+  - Atomically hashes the new password, clears `must_change_password`, rotates the current `ab_session` cookie (`HttpOnly`, `SameSite=strict`, host-only, `Secure` when HTTPS), and revokes all other active web sessions for the account. Never logs passwords in audit rows or logs.
+  - Accounts flagged with `must_change_password = 1` are redirected to `/account` on login and on every other Web UI `GET` request (and refused `403 password_change_required` on Web UI mutations) until rotation completes.
+  - Added server CLI support: `agent-board principal create --must-change-password`, `agent-board principal set-password --password-stdin [--must-change-password]`, and `agent-board principal require-password-change`.
+
 ## [0.8.1] - 2026-12-23
 
 ### Added

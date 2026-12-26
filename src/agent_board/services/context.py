@@ -35,6 +35,8 @@ class AuthContext:
     board_scope: tuple[str, ...] = ("*",)
     max_role: str = "owner"
     csrf_token: str | None = None
+    session_id_hash: str | None = None
+    must_change_password: bool = False
     ip: str | None = None
 
     @property

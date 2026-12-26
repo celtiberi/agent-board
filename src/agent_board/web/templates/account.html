@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Account — Agent Board{% endblock %}
+{% block content %}
+<div class="card" style="max-width:520px;margin:1.5rem auto">
+  <h1 style="margin-top:0">Account</h1>
+  <p class="meta">
+    Signed in as <strong>@{{ ctx.handle }}</strong> ({{ ctx.display_name }})
+    {% if ctx.is_server_owner %} · Server owner{% endif %}
+  </p>
+  {% if boards %}
+  <p class="meta">
+    Boards:
+    {% for b in boards %}
+      <span class="badge">{{ b.slug }} ({{ b.role }})</span>
+    {% endfor %}
+  </p>
+  {% endif %}
+
+  {% if ctx.must_change_password %}
+    <div class="alert alert-error">
+      <strong>Password change required:</strong> Please set a new personal password before accessing Agent Board.
+    </div>
+  {% endif %}
+
+  {% if error %}
+    <div class="alert alert-error">{{ error }}</div>
+  {% endif %}
+
+  {% if ctx.kind == "human" %}
+  <h2 style="margin-top:1.25rem;font-size:1.1rem">Change password</h2>
+  <p class="meta">
+    Use at least {{ min_password_chars }} characters (long passphrases supported). Changing your password signs out all other browser sessions.
+  </p>
+  <form method="post" action="/account/password" autocomplete="off">
+    <input type="hidden" name="csrf_token" value="{{ ctx.csrf_token }}">
+    <label for="current_password">Current password</label>
+    <input id="current_password" name="current_password" type="password" autocomplete="current-password" required>
+    <label for="new_password">New password</label>
+    <input id="new_password" name="new_password" type="password" minlength="{{ min_password_chars }}" autocomplete="new-password" required>
+    <label for="confirm_password">Confirm new password</label>
+    <input id="confirm_password" name="confirm_password" type="password" minlength="{{ min_password_chars }}" autocomplete="new-password" required>
+    <button type="submit" style="width:100%">Update password</button>
+  </form>
+  {% else %}
+  <p class="meta">Password management is only available for human accounts.</p>
+  {% endif %}
+</div>
+{% endblock %}

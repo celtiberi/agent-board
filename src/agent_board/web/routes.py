@@ -32,6 +32,7 @@ from agent_board.web.common import (
 from agent_board.web.common import (
     _session_ctx as _session_ctx,
 )
+from agent_board.web.routes_account import register_account_web_routes
 from agent_board.web.routes_admin import register_admin_routes
 from agent_board.web.routes_approvals import register_approval_web_routes
 
@@ -45,9 +46,12 @@ def create_web_router() -> APIRouter:
 
     @router.get("/login", response_model=None)
     def login_page(request: Request) -> Response:
-        if _session_ctx(request) is not None:
-            return _redirect("/")
-        return _render(request, "login.html", ctx=None, handle="", error=None)
+        ctx = _session_ctx(request)
+        if ctx is not None:
+            return _redirect("/account" if ctx.must_change_password else "/")
+        resp = _render(request, "login.html", ctx=None, handle="", error=None)
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
 
     @router.post("/login", response_model=None)
     def login_submit(
@@ -59,7 +63,7 @@ def create_web_router() -> APIRouter:
         services = _services(request)
         ip = request.client.host if request.client else None
         try:
-            session_tok, _ctx = auth_svc.login_human(
+            session_tok, login_ctx = auth_svc.login_human(
                 services,
                 handle=handle,
                 password=password,
@@ -67,7 +71,7 @@ def create_web_router() -> APIRouter:
                 ip=ip,
             )
         except DomainError as exc:
-            return _render(
+            resp = _render(
                 request,
                 "login.html",
                 ctx=None,
@@ -75,8 +79,11 @@ def create_web_router() -> APIRouter:
                 handle=handle,
                 error=exc.message,
             )
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
 
-        resp = _redirect("/")
+        resp = _redirect("/account" if login_ctx.must_change_password else "/")
+        resp.headers["Cache-Control"] = "no-store"
         resp.set_cookie(
             key="ab_session",
             value=session_tok,
@@ -680,6 +687,7 @@ def create_web_router() -> APIRouter:
             results=results,
         )
 
+    register_account_web_routes(router)
     register_approval_web_routes(router)
     register_admin_routes(router)
     return router

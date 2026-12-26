@@ -10,7 +10,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from agent_board import __version__
 from agent_board.backup.manager import run_backup_scheduler
@@ -70,11 +70,40 @@ def create_app(
     api = FastAPI(title="Agent Board", version=__version__, lifespan=lifespan)
     api.state.services = app_services
 
+    _MUST_CHANGE_ALLOWLIST = frozenset({"/account", "/account/password", "/logout", "/login", "/healthz"})
+
     @api.middleware("http")
     async def security_headers_middleware(request: Request, call_next: Any) -> Any:
-        response = await call_next(request)
+        path = request.url.path
+        response: Any = None
+        if (
+            not path.startswith("/api/")
+            and not path.startswith("/mcp")
+            and not path.startswith("/static/")
+            and path not in _MUST_CHANGE_ALLOWLIST
+        ):
+            from agent_board.web.common import _session_ctx
+
+            ctx = _session_ctx(request)
+            if ctx is not None and ctx.auth_kind == "session" and ctx.must_change_password:
+                if request.method in ("GET", "HEAD"):
+                    response = RedirectResponse(url="/account", status_code=303)
+                else:
+                    response = JSONResponse(
+                        status_code=403,
+                        content={
+                            "error": {
+                                "code": "password_change_required",
+                                "message": "Password change required at /account before continuing",
+                            }
+                        },
+                    )
+                response.headers["Cache-Control"] = "no-store"
+
+        if response is None:
+            response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        if not request.url.path.startswith("/api/"):
+        if not path.startswith("/api/"):
             response.headers.setdefault("X-Frame-Options", "DENY")
             response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'")
             response.headers.setdefault("Referrer-Policy", "same-origin")

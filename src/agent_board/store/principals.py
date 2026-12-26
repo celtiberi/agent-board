@@ -114,20 +114,43 @@ def upsert_human_auth(
     password_hash: str,
     totp_secret_enc: str | None,
     updated_at: str,
+    must_change_password: bool = False,
 ) -> None:
     conn.execute(
         """
-        INSERT INTO human_auth (principal_id, password_hash, totp_secret_enc, failed_attempts, locked_until, updated_at)
-        VALUES (?, ?, ?, 0, NULL, ?)
+        INSERT INTO human_auth (
+            principal_id, password_hash, totp_secret_enc,
+            failed_attempts, locked_until, updated_at, must_change_password
+        )
+        VALUES (?, ?, ?, 0, NULL, ?, ?)
         ON CONFLICT(principal_id) DO UPDATE SET
             password_hash = excluded.password_hash,
             totp_secret_enc = COALESCE(excluded.totp_secret_enc, human_auth.totp_secret_enc),
             failed_attempts = 0,
             locked_until = NULL,
-            updated_at = excluded.updated_at
+            updated_at = excluded.updated_at,
+            must_change_password = excluded.must_change_password
         """,
-        (principal_id, password_hash, totp_secret_enc, updated_at),
+        (principal_id, password_hash, totp_secret_enc, updated_at, int(must_change_password)),
     )
+
+
+def set_human_must_change_password(
+    conn: sqlite3.Connection,
+    *,
+    principal_id: str,
+    must_change_password: bool,
+    updated_at: str,
+) -> int:
+    cur = conn.execute(
+        """
+        UPDATE human_auth
+        SET must_change_password = ?, updated_at = ?
+        WHERE principal_id = ?
+        """,
+        (int(must_change_password), updated_at, principal_id),
+    )
+    return cur.rowcount
 
 
 def get_human_auth(conn: sqlite3.Connection, principal_id: str) -> sqlite3.Row | None:
@@ -290,9 +313,11 @@ def get_web_session(conn: sqlite3.Connection, id_hash: str) -> sqlite3.Row | Non
         """
         SELECT ws.*, p.handle AS principal_handle, p.kind AS principal_kind,
                p.display_name AS principal_display_name, p.is_server_owner,
-               p.disabled_at AS principal_disabled_at
+               p.disabled_at AS principal_disabled_at,
+               COALESCE(ha.must_change_password, 0) AS must_change_password
         FROM web_sessions ws
         JOIN principals p ON p.id = ws.principal_id
+        LEFT JOIN human_auth ha ON ha.principal_id = ws.principal_id
         WHERE ws.id_hash = ?
         """,
         (id_hash,),
@@ -304,6 +329,34 @@ def revoke_web_session(conn: sqlite3.Connection, id_hash: str, revoked_at: str) 
         "UPDATE web_sessions SET revoked_at = ? WHERE id_hash = ?",
         (revoked_at, id_hash),
     )
+
+
+def revoke_other_web_sessions(
+    conn: sqlite3.Connection,
+    principal_id: str,
+    *,
+    keep_id_hash: str | None,
+    revoked_at: str,
+) -> int:
+    if keep_id_hash is None:
+        cur = conn.execute(
+            """
+            UPDATE web_sessions
+            SET revoked_at = ?
+            WHERE principal_id = ? AND revoked_at IS NULL
+            """,
+            (revoked_at, principal_id),
+        )
+    else:
+        cur = conn.execute(
+            """
+            UPDATE web_sessions
+            SET revoked_at = ?
+            WHERE principal_id = ? AND id_hash != ? AND revoked_at IS NULL
+            """,
+            (revoked_at, principal_id, keep_id_hash),
+        )
+    return cur.rowcount
 
 
 def update_human_totp(conn: sqlite3.Connection, principal_id: str, totp_secret_enc: str | None, updated_at: str) -> Any:

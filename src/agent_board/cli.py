@@ -111,6 +111,11 @@ def principal_create(
     display_name: str = typer.Option("", "--display-name"),
     owner: bool = typer.Option(False, "--owner", is_flag=True),
     password: str | None = typer.Option(None, "--password"),
+    must_change_password: bool = typer.Option(
+        False,
+        "--must-change-password",
+        help="Require the human account to change its password at first Web UI login.",
+    ),
 ) -> None:
     """Create a principal."""
     services = _services()
@@ -124,6 +129,61 @@ def principal_create(
             display_name=display_name or handle,
             is_server_owner=owner,
             password=password,
+            must_change_password=must_change_password,
+        )
+        typer.echo(json.dumps(res, indent=2))
+    finally:
+        services.close()
+
+
+@principal_app.command("set-password")
+def principal_set_password(
+    handle: str = typer.Argument(...),
+    password_stdin: bool = typer.Option(
+        False,
+        "--password-stdin",
+        help="Read the new password from stdin (avoids shell history and argv exposure).",
+    ),
+    must_change_password: bool = typer.Option(
+        False,
+        "--must-change-password",
+        help="Require password rotation on next Web UI login.",
+    ),
+) -> None:
+    """Set or reset a human principal's password and revoke active web sessions."""
+    if password_stdin:
+        raw_pw = sys.stdin.read().rstrip("\r\n")
+    else:
+        raw_pw = typer.prompt(f"New password for @{handle}", hide_input=True, confirmation_prompt=True)
+    services = _services()
+    try:
+        ctx = _owner_ctx(services)
+        res = auth_svc.admin_set_human_password(
+            services,
+            ctx,
+            handle=handle,
+            password=raw_pw,
+            must_change_password=must_change_password,
+        )
+        typer.echo(json.dumps(res, indent=2))
+    finally:
+        services.close()
+
+
+@principal_app.command("require-password-change")
+def principal_require_password_change(
+    handle: str = typer.Argument(...),
+    clear: bool = typer.Option(False, "--clear", help="Clear the must_change_password flag instead of setting it."),
+) -> None:
+    """Require (or clear) mandatory password change at next Web UI action for a human principal."""
+    services = _services()
+    try:
+        ctx = _owner_ctx(services)
+        res = auth_svc.set_must_change_password(
+            services,
+            ctx,
+            handle=handle,
+            must_change_password=not clear,
         )
         typer.echo(json.dumps(res, indent=2))
     finally:

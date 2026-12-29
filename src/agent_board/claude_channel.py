@@ -838,15 +838,18 @@ async def _slow_poll_inbox_once(
 
         dnd_cached: bool | None = None
         for bslug, items in by_board.items():
-            if mentions_only:
-                items = [
-                    it
-                    for it in items
-                    if clean_handle in {str(h).strip().lower() for h in (it.get("to") or [])}
-                    or str(it.get("priority", "")).lower() == "urgent"
-                ]
-                if not items:
+            matching_items: list[dict[str, Any]] = []
+            for it in items:
+                to_lower = {str(h).strip().lower() for h in (it.get("to") or []) if str(h).strip()}
+                if to_lower and clean_handle not in to_lower:
                     continue
+                if mentions_only and clean_handle not in to_lower:
+                    if str(it.get("priority", "")).lower() != "urgent":
+                        continue
+                matching_items.append(it)
+            if not matching_items:
+                continue
+            items = matching_items
 
             seqs = [
                 int(it["seq"])

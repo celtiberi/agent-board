@@ -710,7 +710,8 @@ def test_sidecar_hogman_ownership_dedupe_delete_after_dispatch_and_slow_poll(
     assert work_q.empty()
     assert deleted == [(SERVER_PEER_ID, MSG_ID_3)]
 
-    # 7. Slow-poll fallback catches missed unread seq=15 (and respects mentions_only on @quiet).
+    # 7. Slow-poll fallback catches missed unread seq=15, skips urgent messages directed to someone else,
+    #    and respects mentions_only on @quiet.
     def _inbox_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/v1/inbox":
             return httpx.Response(
@@ -724,7 +725,15 @@ def test_sidecar_hogman_ownership_dedupe_delete_after_dispatch_and_slow_poll(
                             "priority": "normal",
                             "to": ["dev"],
                             "thread_title": "general",
-                        }
+                        },
+                        {
+                            "board_slug": "alpha",
+                            "seq": 16,
+                            "type": "task",
+                            "priority": "urgent",
+                            "to": ["someone-else"],
+                            "thread_title": "security-alerts",
+                        },
                     ]
                 },
             )
@@ -746,8 +755,9 @@ def test_sidecar_hogman_ownership_dedupe_delete_after_dispatch_and_slow_poll(
     assert polled is not None
     assert polled["source"] == "slow-poll"
     assert polled["latest_seq"] == 15
+    assert polled["urgent"] is False
 
-    # @quiet is mentions_only and not in `to` -> slow-poll skips it.
+    # @quiet is mentions_only and not in `to` (even though seq=16 is urgent for someone-else) -> slow-poll skips it.
     count_quiet = sidecar._poll_handle_inbox_once(
         handle="quiet",
         url="http://board.local",
@@ -922,6 +932,13 @@ def test_claude_channel_hogman_strict_metadata_ownership_and_slow_poll(tmp_path:
                                 "priority": "normal",
                                 "to": ["reviewer"],
                                 "body_md": "secret prose must not leak",
+                            },
+                            {
+                                "board_slug": "alpha",
+                                "seq": 46,
+                                "priority": "urgent",
+                                "to": ["someone-else"],
+                                "body_md": "urgent alert for another teammate",
                             },
                             {
                                 "board_slug": "beta",

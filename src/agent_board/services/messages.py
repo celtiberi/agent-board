@@ -1065,7 +1065,8 @@ def get_message_delivery(
 
         sub_rows = conn.execute(
             """
-            SELECT id, principal_id, boards, active, failure_count, last_sent_at
+            SELECT id, principal_id, boards, active, failure_count, last_sent_at,
+                   CASE WHEN LOWER(url) LIKE 'hogman://%' THEN 'hogman' ELSE 'webhook' END AS transport
             FROM subscriptions
             """
         ).fetchall()

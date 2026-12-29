@@ -22,7 +22,7 @@ from agent_board.store import telemetry as telemetry_store
 from agent_board.web.rendering import format_chicago_time
 
 _CHICAGO = ZoneInfo("America/Chicago")
-_URL_RE = re.compile(r"https?://\S+")
+_URL_RE = re.compile(r"(?:https?|hogman)://\S+", re.IGNORECASE)
 _HEALTH_ORDER = {
     "disabled": 0,
     "failing": 1,

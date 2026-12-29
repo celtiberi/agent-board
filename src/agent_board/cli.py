@@ -415,17 +415,25 @@ def claude_channel_cmd(
         "--config-dir",
         help="Optional Agent Board config directory override (defaults to ~/.config/agent-board).",
     ),
-    boards: str = typer.Option("*", "--boards", help="Board slug(s) or '*' for outbound SSE stream."),
+    boards: str = typer.Option("*", "--boards", help="Board slug(s) or '*' for wake stream."),
     mentions_only: bool = typer.Option(False, "--mentions-only", help="Only wake on mentions/urgent events."),
-    url: str | None = typer.Option(None, "--url", help="Optional server URL override for direct SSE mode."),
-    token: str | None = typer.Option(None, "--token", help="Optional Bearer token override for direct SSE mode."),
+    url: str | None = typer.Option(None, "--url", help="Optional server URL override for SSE/slow-poll."),
+    token: str | None = typer.Option(None, "--token", help="Optional Bearer token override for SSE/slow-poll."),
     mode: str = typer.Option(
         "auto",
         "--mode",
-        help="Wake transport mode: 'auto' (direct outbound SSE if profile exists), 'sse', or 'socket'.",
+        help="Wake transport mode: 'auto' (hogman_wake.toml or SSE/socket), 'sse', 'dual', 'hogman', or 'socket'.",
+    ),
+    hogman_pen: str | None = typer.Option(None, "--hogman-pen", help="Hogman pen slug for PO Box wakes."),
+    hogman_sender: str | None = typer.Option(
+        None, "--hogman-sender", help="Pinned 64-hex peer_id of the Agent Board server sending Hogman wakes."
+    ),
+    hogman_app: str | None = typer.Option(None, "--hogman-app", help="Hogman AgentResult app namespace."),
+    poll_interval: float | None = typer.Option(
+        None, "--poll-interval", help="Slow-poll inbox fallback interval in seconds for dual/hogman mode."
     ),
 ) -> None:
-    """Run a stdio Claude Code MCP Channel listener (direct outbound SSE primary, Unix socket optional)."""
+    """Run a stdio Claude Code MCP Channel listener (SSE, Hogman PO Box, dual mode, or Unix socket)."""
     from agent_board.claude_channel import run_claude_channel
 
     raise SystemExit(
@@ -437,5 +445,9 @@ def claude_channel_cmd(
             boards=boards,
             mentions_only=mentions_only,
             mode=mode,
+            hogman_pen=hogman_pen,
+            hogman_sender=hogman_sender,
+            hogman_app=hogman_app,
+            poll_interval_s=poll_interval,
         )
     )

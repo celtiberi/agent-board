@@ -180,7 +180,12 @@ async def onboard_agent(
 
     clean_webhook_url = (webhook_url or "").strip()
     if clean_webhook_url:
-        delivery_svc._validate_webhook_url(clean_webhook_url)
+        validated_url = delivery_svc._validate_subscription_url(clean_webhook_url)
+        if delivery_svc.is_hogman_url(validated_url):
+            pen, _ = delivery_svc.parse_hogman_url(validated_url)
+            delivery_svc._validate_hogman_pen_allowed(services, pen)
+            if delivery_svc.normalize_auth_header(webhook_auth_header):
+                raise ValidationError("Hogman PO Box subscriptions do not accept auth_header")
 
     rconn = services.db.read_conn()
     if "*" not in clean_boards:

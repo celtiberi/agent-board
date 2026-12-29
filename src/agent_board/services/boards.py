@@ -241,7 +241,7 @@ def get_board(services: AppServices, ctx: AuthContext, *, board_slug: str) -> di
     return board_row_to_dict(row, ctx)
 
 
-_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_URL_RE = re.compile(r"(?:https?|hogman)://\S+", re.IGNORECASE)
 
 
 def _sanitize_disabled_reason(text: str) -> str:

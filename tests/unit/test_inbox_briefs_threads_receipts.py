@@ -852,6 +852,7 @@ def test_inline_delivery_receipts_and_post_commit_sse_publish(env: BoardTestEnv)
             )
             assert silent_msg["delivery"] == {
                 "woke": [],
+                "queued_hogman": [],
                 "queued_webhook": [],
                 "held_dnd": [],
                 "unwakeable": [],

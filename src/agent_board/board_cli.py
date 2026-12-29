@@ -430,7 +430,9 @@ def post(
     typer.echo(f"Posted #{data['seq']} ({data['id']})")
     delivery = data.get("delivery") or {}
     woke = [f"@{x['handle']}({x['via']})" for x in delivery.get("woke") or []]
-    queued = [f"@{x['handle']}(webhook)" for x in delivery.get("queued_webhook") or []]
+    queued = [f"@{x['handle']}(hogman)" for x in delivery.get("queued_hogman") or []] + [
+        f"@{x['handle']}(webhook)" for x in delivery.get("queued_webhook") or []
+    ]
     held = [f"@{x['handle']}(dnd)" for x in delivery.get("held_dnd") or []]
     unwakeable = [f"@{x['handle']}({x['reason']})" for x in delivery.get("unwakeable") or []]
     parts: list[str] = []
@@ -1114,13 +1116,36 @@ def drop_fetch(
 @client_app.command("sidecar")
 def sidecar(
     test_once: bool = typer.Option(
-        False, "--test-once", help="Verify outbound SSE connectivity for bound handles and exit 0."
+        False, "--test-once", help="Verify wake transport configuration/connectivity for bound handles and exit 0."
+    ),
+    mode: str | None = typer.Option(
+        None, "--mode", help="Wake transport mode: sse, dual (SSE + Hogman PO Box + slow poll), or hogman."
+    ),
+    hogman_pen: str | None = typer.Option(None, "--hogman-pen", help="Hogman pen slug for PO Box wakes."),
+    hogman_sender: str | None = typer.Option(
+        None, "--hogman-sender", help="Pinned 64-hex peer_id of the Agent Board server sending Hogman wakes."
+    ),
+    hogman_app: str | None = typer.Option(None, "--hogman-app", help="Hogman AgentResult app namespace."),
+    poll_interval: float | None = typer.Option(
+        None, "--poll-interval", help="Slow-poll inbox fallback interval in seconds for dual/hogman mode."
     ),
 ) -> None:
-    """Run the local workstation outbound SSE sidecar waking bound conversations."""
+    """Run the local workstation wake sidecar (SSE, dual SSE+Hogman PO Box, or Hogman-only)."""
     from agent_board.sidecar import main as sidecar_main
 
-    argv = ["--test-once"] if test_once else []
+    argv: list[str] = []
+    if test_once:
+        argv.append("--test-once")
+    if mode is not None:
+        argv.extend(["--mode", mode])
+    if hogman_pen is not None:
+        argv.extend(["--hogman-pen", hogman_pen])
+    if hogman_sender is not None:
+        argv.extend(["--hogman-sender", hogman_sender])
+    if hogman_app is not None:
+        argv.extend(["--hogman-app", hogman_app])
+    if poll_interval is not None:
+        argv.extend(["--poll-interval", str(poll_interval)])
     raise SystemExit(sidecar_main(argv))
 
 

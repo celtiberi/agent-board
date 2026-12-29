@@ -173,7 +173,8 @@ def list_subscriptions_for_board_members(conn: sqlite3.Connection, board_id: str
     """Return non-secret subscription status fields for principals enrolled on a board."""
     return conn.execute(
         """
-        SELECT s.id, s.principal_id, s.boards, s.active, s.failure_count, s.disabled_reason, s.last_sent_at
+        SELECT s.id, s.principal_id, s.boards, s.active, s.failure_count, s.disabled_reason, s.last_sent_at,
+               CASE WHEN LOWER(s.url) LIKE 'hogman://%' THEN 'hogman' ELSE 'webhook' END AS transport
         FROM subscriptions s
         WHERE EXISTS (
             SELECT 1 FROM memberships m

@@ -100,6 +100,8 @@ async def test_subscription(
         raise NotFoundError(f"Subscription '{sub_id}' not found")
     if sub["principal_id"] != ctx.principal_id and not ctx.has_server_owner_privilege:
         raise PermissionDeniedError("Cannot test another principal's subscription")
+    if delivery_svc.is_hogman_url(str(sub["url"])) and not ctx.has_server_owner_privilege:
+        raise PermissionDeniedError("Only the server owner can test Hogman PO Box subscriptions")
 
     worker = services.nudge_worker
     if worker is None:

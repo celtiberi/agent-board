@@ -44,6 +44,7 @@ class Settings:
     web_trusted_ips: tuple[str, ...] = ()
     hogman_api_sock: Path | None = None
     hogman_wake_app: str = DEFAULT_HOGMAN_WAKE_APP
+    hogman_wake_allowed_pens: tuple[str, ...] = ()
 
     def resolved_hogman_api_sock(self) -> Path:
         return discover_hogman_api_sock(self.hogman_api_sock)
@@ -146,6 +147,14 @@ def load_settings(data_dir: Path | None = None) -> Settings:
     hogman_wake_app_raw = _get("AGENT_BOARD_HOGMAN_WAKE_APP", "hogman_wake_app", DEFAULT_HOGMAN_WAKE_APP)
     hogman_wake_app = str(hogman_wake_app_raw or DEFAULT_HOGMAN_WAKE_APP).strip() or DEFAULT_HOGMAN_WAKE_APP
 
+    allowed_pens_raw = _get("AGENT_BOARD_HOGMAN_ALLOWED_PENS", "hogman_wake_allowed_pens", ())
+    if isinstance(allowed_pens_raw, str):
+        hogman_wake_allowed_pens = tuple(p.strip().lower() for p in allowed_pens_raw.split(",") if p.strip())
+    elif isinstance(allowed_pens_raw, (list, tuple)):
+        hogman_wake_allowed_pens = tuple(str(p).strip().lower() for p in allowed_pens_raw if str(p).strip())
+    else:
+        hogman_wake_allowed_pens = ()
+
     return Settings(
         data_dir=resolved_data,
         bind=str(_get("AGENT_BOARD_BIND", "bind", "127.0.0.1:8790")),
@@ -175,4 +184,5 @@ def load_settings(data_dir: Path | None = None) -> Settings:
         web_trusted_ips=web_trusted_ips,
         hogman_api_sock=hogman_api_sock,
         hogman_wake_app=hogman_wake_app,
+        hogman_wake_allowed_pens=hogman_wake_allowed_pens,
     )

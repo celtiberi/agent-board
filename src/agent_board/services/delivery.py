@@ -704,6 +704,16 @@ def normalize_auth_header(raw: str | None) -> str | None:
     return val or None
 
 
+def _validate_hogman_pen_allowed(services: AppServices, pen: str) -> None:
+    allowed = services.settings.hogman_wake_allowed_pens
+    if not allowed:
+        raise ValidationError(
+            "Hogman PO Box wakes are disabled on this server (hogman_wake_allowed_pens is empty)"
+        )
+    if pen not in allowed:
+        raise ValidationError(f"Hogman pen '{pen}' is not allowlisted for PO Box wakes")
+
+
 def _validate_subscription_url(url: str) -> str:
     raw = url.strip()
     if is_hogman_url(raw):
@@ -737,6 +747,11 @@ def create_subscription(
 ) -> dict[str, Any]:
     clean_url = _validate_subscription_url(url)
     hogman_target = is_hogman_url(clean_url)
+    if hogman_target:
+        if not ctx.has_server_owner_privilege:
+            raise PermissionDeniedError("Only the server owner can manage Hogman PO Box subscriptions")
+        pen, _ = parse_hogman_url(clean_url)
+        _validate_hogman_pen_allowed(services, pen)
     if payload_format != "default":
         raise ValidationError("payload_format must be 'default'")
     if min_interval_s < 0 or min_interval_s > MAX_SUB_INTERVAL_S:
@@ -841,6 +856,8 @@ def delete_subscription(services: AppServices, ctx: AuthContext, *, sub_id: str)
             raise NotFoundError(f"Subscription '{sub_id}' not found")
         if row["principal_id"] != ctx.principal_id and not ctx.has_server_owner_privilege:
             raise PermissionDeniedError("Cannot delete another principal's subscription")
+        if is_hogman_url(str(row["url"])) and not ctx.has_server_owner_privilege:
+            raise PermissionDeniedError("Only the server owner can manage Hogman PO Box subscriptions")
         delivery_store.delete_subscription(conn, sub_id)
         record_audit(conn, ctx=ctx, action="subscription.delete", ok=True, target=sub_id)
     return {"id": sub_id, "deleted": True}
@@ -876,7 +893,13 @@ def update_subscription(
             raise PermissionDeniedError("Cannot update another principal's subscription")
 
         next_url = clean_url_input if clean_url_input is not None else str(row["url"])
+        prev_is_hogman = is_hogman_url(str(row["url"]))
         next_is_hogman = is_hogman_url(next_url)
+        if (prev_is_hogman or next_is_hogman) and not ctx.has_server_owner_privilege:
+            raise PermissionDeniedError("Only the server owner can manage Hogman PO Box subscriptions")
+        if next_is_hogman:
+            pen, _ = parse_hogman_url(next_url)
+            _validate_hogman_pen_allowed(services, pen)
         next_boards = (
             [b.strip() for b in boards if b.strip()] or ["*"]
             if boards is not None
@@ -946,6 +969,8 @@ def reenable_subscription(services: AppServices, ctx: AuthContext, *, sub_id: st
             raise NotFoundError(f"Subscription '{sub_id}' not found")
         if row["principal_id"] != ctx.principal_id and not ctx.has_server_owner_privilege:
             raise PermissionDeniedError("Cannot modify another principal's subscription")
+        if is_hogman_url(str(row["url"])) and not ctx.has_server_owner_privilege:
+            raise PermissionDeniedError("Only the server owner can manage Hogman PO Box subscriptions")
         delivery_store.heal_subscription_delivery(
             conn,
             sub_id=sub_id,

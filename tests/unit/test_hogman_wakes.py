@@ -114,7 +114,122 @@ def test_hogman_url_validation_and_api_sock_discovery(tmp_path: Path, monkeypatc
     assert discover_hogman_api_sock() == Path.home() / ".hogman" / "api" / "api.sock"
 
 
+def test_hogman_subscription_authorization_and_pen_allowlist(env) -> None:
+    app = create_app(env.services, enable_background_tasks=False)
+    client = TestClient(app)
+    hogman_url = f"hogman://team-pen/{LAPTOP_PEER_ID}"
+    other_pen_url = f"hogman://other-pen/{LAPTOP_PEER_ID}"
+
+    # 1. Default empty hogman_wake_allowed_pens fails closed even for server owner.
+    assert env.services.settings.hogman_wake_allowed_pens == ()
+    resp_disabled = client.post(
+        "/api/v1/subscriptions",
+        headers={"Authorization": f"Bearer {env.owner_token}"},
+        json={"url": hogman_url, "boards": ["alpha"], "principal_handle": "bob"},
+    )
+    assert resp_disabled.status_code == 400
+    assert "hogman_wake_allowed_pens" in resp_disabled.text
+
+    # 2. Allowlist only team-pen; non-allowlisted pen still rejected for server owner.
+    env.services.settings.hogman_wake_allowed_pens = ("team-pen",)
+    resp_wrong_pen = client.post(
+        "/api/v1/subscriptions",
+        headers={"Authorization": f"Bearer {env.owner_token}"},
+        json={"url": other_pen_url, "boards": ["alpha"], "principal_handle": "bob"},
+    )
+    assert resp_wrong_pen.status_code == 400
+    assert "allowlisted" in resp_wrong_pen.text
+
+    # 3. Non-owner member creating hogman:// for themselves gets 403.
+    resp_member_create = client.post(
+        "/api/v1/subscriptions",
+        headers={"Authorization": f"Bearer {env.bob_token}"},
+        json={"url": hogman_url, "boards": ["alpha"]},
+    )
+    assert resp_member_create.status_code == 403
+
+    # 4. Non-owner member patching http:// -> hogman:// gets 403.
+    bob_http = client.post(
+        "/api/v1/subscriptions",
+        headers={"Authorization": f"Bearer {env.bob_token}"},
+        json={"url": "https://hooks.example.test/bob", "boards": ["alpha"]},
+    )
+    assert bob_http.status_code == 201
+    bob_http_id = bob_http.json()["id"]
+
+    resp_member_retarget = client.patch(
+        f"/api/v1/subscriptions/{bob_http_id}",
+        headers={"Authorization": f"Bearer {env.bob_token}"},
+        json={"url": hogman_url},
+    )
+    assert resp_member_retarget.status_code == 403
+
+    # 5. Server owner creates hogman:// for bob; bob cannot patch, test, enable, or delete it (all 403).
+    owner_hogman = client.post(
+        "/api/v1/subscriptions",
+        headers={"Authorization": f"Bearer {env.owner_token}"},
+        json={"url": hogman_url, "boards": ["alpha"], "principal_handle": "bob"},
+    )
+    assert owner_hogman.status_code == 201
+    hogman_sub_id = owner_hogman.json()["id"]
+
+    assert (
+        client.patch(
+            f"/api/v1/subscriptions/{hogman_sub_id}",
+            headers={"Authorization": f"Bearer {env.bob_token}"},
+            json={"debounce_s": 0},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/api/v1/subscriptions/{hogman_sub_id}/test",
+            headers={"Authorization": f"Bearer {env.bob_token}"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/api/v1/subscriptions/{hogman_sub_id}/enable",
+            headers={"Authorization": f"Bearer {env.bob_token}"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.delete(
+            f"/api/v1/subscriptions/{hogman_sub_id}",
+            headers={"Authorization": f"Bearer {env.bob_token}"},
+        ).status_code
+        == 403
+    )
+
+    # 6. Server owner patching hogman:// to a non-allowlisted pen is rejected.
+    assert (
+        client.patch(
+            f"/api/v1/subscriptions/{hogman_sub_id}",
+            headers={"Authorization": f"Bearer {env.owner_token}"},
+            json={"url": other_pen_url},
+        ).status_code
+        == 400
+    )
+
+    # 7. Delivery-time defense in depth: if pen is later removed from hogman_wake_allowed_pens, delivery fails closed.
+    env.services.settings.hogman_wake_allowed_pens = ()
+    called = {"count": 0}
+
+    def _never_called(_request: httpx.Request) -> httpx.Response:
+        called["count"] += 1
+        return httpx.Response(200, json={"accepted": [MSG_ID_1], "rejected": []})
+
+    worker = NudgeWorker(env.services, hogman_transport=httpx.MockTransport(_never_called))
+    res = asyncio.run(worker.send_test_nudge(sub_id=hogman_sub_id))
+    assert res["ok"] is False
+    assert "allowlisted" in str(res["error"]).lower()
+    assert called["count"] == 0
+
+
 def test_hogman_subscription_validation_patch_scrub_and_visibility(env) -> None:
+    env.services.settings.hogman_wake_allowed_pens = ("team-pen",)
     app = create_app(env.services, enable_background_tasks=False)
     client = TestClient(app)
     hogman_url = f"hogman://team-pen/{LAPTOP_PEER_ID}"
@@ -240,6 +355,7 @@ def test_hogman_subscription_validation_patch_scrub_and_visibility(env) -> None:
 
 
 def test_nudge_worker_deliver_hogman_success_rejection_and_missing_socket(env, tmp_path: Path) -> None:
+    env.services.settings.hogman_wake_allowed_pens = ("team-pen",)
     hogman_url = f"hogman://team-pen/{LAPTOP_PEER_ID}"
     sub = delivery_svc.create_subscription(
         env.services,
@@ -332,7 +448,7 @@ def test_nudge_worker_deliver_hogman_success_rejection_and_missing_socket(env, t
     assert rej_row is not None
     assert rej_row["status"] == "pending"
     assert rej_row["attempt"] == 1
-    assert "unknown_peer" in rej_row["last_error"]
+    assert "rejected delivery" in rej_row["last_error"]
 
     # 4. HTTP 429 from api.sock returns ok=False cleanly.
     mode["resp"] = "429"
@@ -414,6 +530,11 @@ def test_hogman_wake_config_fail_closed_and_parser_security(tmp_path: Path, monk
     assert parse_hogman_inbox_line(
         _make_ndjson_line(app="other.app", body={"board": "alpha"}),
         expected_sender_peer_id=SERVER_PEER_ID,
+    ) is None
+    assert parse_hogman_inbox_line(
+        _make_ndjson_line(pen="wrong-pen", body={"board": "alpha"}),
+        expected_sender_peer_id=SERVER_PEER_ID,
+        expected_pen="team-pen",
     ) is None
 
 

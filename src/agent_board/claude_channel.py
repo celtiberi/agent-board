@@ -649,6 +649,7 @@ def _project_hogman_wake_for_handle(
         raw_line,
         expected_sender_peer_id=hogman_cfg.expected_sender_peer_id,
         expected_app=hogman_cfg.app,
+        expected_pen=hogman_cfg.pen,
     )
     if msg is None:
         return None, False, None

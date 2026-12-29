@@ -243,6 +243,7 @@ def parse_hogman_inbox_line(
     *,
     expected_sender_peer_id: str,
     expected_app: str = DEFAULT_HOGMAN_WAKE_APP,
+    expected_pen: str | None = None,
 ) -> HogmanWakeMessage | None:
     """Parse and authenticate one NDJSON line from `hogman inbox --watch --json`.
 
@@ -252,6 +253,10 @@ def parse_hogman_inbox_line(
     clean_expected = expected_sender_peer_id.strip().lower()
     if not is_valid_peer_id(clean_expected):
         raise ValueError("expected_sender_peer_id must be a valid 64-character lowercase hex peer ID")
+
+    clean_expected_pen = expected_pen.strip().lower() if expected_pen is not None else None
+    if clean_expected_pen is not None and not is_valid_pen_slug(clean_expected_pen):
+        raise ValueError(f"Invalid expected_pen {expected_pen!r}")
 
     line = raw_line.strip()
     if not line:
@@ -278,6 +283,10 @@ def parse_hogman_inbox_line(
     sender_peer_id = str(item.get("sender_peer_id") or "").strip().lower()
     pen = str(item.get("pen") or "").strip().lower()
     cursor = str(item.get("cursor") or "").strip()
+
+    if clean_expected_pen is not None and pen != clean_expected_pen:
+        logger.warning("Dropping Hogman agent_result from unexpected pen %r (expected %r)", pen, clean_expected_pen)
+        return None
 
     if not is_valid_msg_id(msg_id) or not is_valid_peer_id(sender_peer_id):
         logger.warning("Dropping Hogman agent_result with invalid msg_id or sender_peer_id")
@@ -381,16 +390,11 @@ def delete_hogman_result_sync(
         cmd = build_inbox_delete_cmd(cfg, sender_peer_id=sender_peer_id, msg_id=msg_id)
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
         if proc.returncode != 0:
-            logger.debug(
-                "hogman inbox delete %s returned rc=%s: %s",
-                msg_id,
-                proc.returncode,
-                proc.stderr.strip()[:200],
-            )
+            logger.debug("hogman inbox delete %s returned rc=%s", msg_id, proc.returncode)
             return False
         return True
     except Exception as exc:
-        logger.debug("hogman inbox delete %s failed: %s", msg_id, exc)
+        logger.debug("hogman inbox delete %s failed (%s)", msg_id, type(exc).__name__)
         return False
 
 
@@ -410,20 +414,15 @@ async def delete_hogman_result_async(
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            _stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+            await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
         except TimeoutError:
             proc.kill()
             await proc.wait()
             return False
         if proc.returncode != 0:
-            logger.debug(
-                "hogman inbox delete %s returned rc=%s: %s",
-                msg_id,
-                proc.returncode,
-                stderr.decode("utf-8", errors="replace").strip()[:200],
-            )
+            logger.debug("hogman inbox delete %s returned rc=%s", msg_id, proc.returncode)
             return False
         return True
     except Exception as exc:
-        logger.debug("hogman inbox delete %s failed: %s", msg_id, exc)
+        logger.debug("hogman inbox delete %s failed (%s)", msg_id, type(exc).__name__)
         return False

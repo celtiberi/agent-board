@@ -107,6 +107,14 @@ class NudgeWorker:
         except ValueError:
             return {"ok": False, "status_code": None, "error": "Invalid hogman subscription target"}
 
+        allowed_pens = self.services.settings.hogman_wake_allowed_pens
+        if not allowed_pens or pen not in allowed_pens:
+            return {
+                "ok": False,
+                "status_code": None,
+                "error": "Hogman pen is not allowlisted for PO Box wakes",
+            }
+
         sock_path = self.services.settings.resolved_hogman_api_sock()
         if self._hogman_transport is None:
             try:
@@ -117,11 +125,11 @@ class NudgeWorker:
                     "status_code": None,
                     "error": "Hogman developer API socket (api.sock) not found",
                 }
-            except OSError as exc:
+            except OSError:
                 return {
                     "ok": False,
                     "status_code": None,
-                    "error": f"Hogman api.sock stat failed: {exc}"[:200],
+                    "error": "Hogman developer API socket stat failed",
                 }
             if not stat.S_ISSOCK(st.st_mode):
                 return {
@@ -163,7 +171,7 @@ class NudgeWorker:
                             return {
                                 "ok": False,
                                 "status_code": resp.status_code,
-                                "error": f"Hogman API HTTP {resp.status_code}: {raw_resp[:160]}",
+                                "error": f"Hogman API returned HTTP {resp.status_code}",
                             }
                         try:
                             data = json.loads(raw_resp)
@@ -182,16 +190,10 @@ class NudgeWorker:
                         accepted = data.get("accepted")
                         rejected = data.get("rejected")
                         if isinstance(rejected, list) and len(rejected) > 0:
-                            first_rej = rejected[0]
-                            reason = (
-                                str(first_rej.get("reason", "rejected"))
-                                if isinstance(first_rej, dict)
-                                else str(first_rej)
-                            )
                             return {
                                 "ok": False,
                                 "status_code": 200,
-                                "error": f"Hogman PO Box rejected: {reason}"[:200],
+                                "error": f"Hogman PO Box rejected delivery ({len(rejected)} recipient(s))",
                             }
                         if isinstance(accepted, list) and len(accepted) >= 1:
                             return {"ok": True, "status_code": 200, "error": None}
@@ -205,7 +207,11 @@ class NudgeWorker:
         except TimeoutError:
             return {"ok": False, "status_code": None, "error": "Hogman API request timed out"}
         except Exception as exc:
-            return {"ok": False, "status_code": None, "error": str(exc)[:300]}
+            return {
+                "ok": False,
+                "status_code": None,
+                "error": f"Hogman API transport error ({type(exc).__name__})",
+            }
 
     async def send_test_nudge(self, *, sub_id: str, board_slug: str | None = None) -> dict[str, Any]:
         conn = self.services.db.read_conn()

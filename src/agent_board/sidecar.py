@@ -23,6 +23,15 @@ from typing import Any
 import httpx
 
 from agent_board.claude_channel import send_channel_event
+from agent_board.hogman_wake import (
+    DEFAULT_SLOW_POLL_INTERVAL_S,
+    VALID_SIDECAR_MODES,
+    HogmanWakeClientConfig,
+    build_inbox_watch_cmd,
+    delete_hogman_result_sync,
+    load_hogman_wake_config,
+    parse_hogman_inbox_line,
+)
 from agent_board.ids import is_valid_handle
 
 logging.basicConfig(
@@ -627,6 +636,14 @@ def _dispatch_to_agentapi(state: ListenerState, item: dict[str, Any]) -> None:
     if proc.returncode == 0:
         _mark(handle)
         logger.info("Dispatched send-message %s (@%s) -> %s", board, handle, conv_id)
+        hogman_del = item.get("_hogman_delete")
+        if isinstance(hogman_del, tuple) and len(hogman_del) == 3:
+            del_fn, del_sender, del_msg_id = hogman_del
+            if callable(del_fn):
+                try:
+                    del_fn(del_sender, del_msg_id)
+                except Exception as exc:
+                    logger.debug("Post-dispatch Hogman inbox delete failed (%s): %s", del_msg_id, exc)
     else:
         _release(handle)
         logger.error(
@@ -1065,6 +1082,459 @@ class SidecarManager:
             worker.join(timeout=3.0)
 
 
+def _check_dnd_active_for_handle(
+    handle: str,
+    *,
+    transport_factory: Callable[[str], httpx.BaseTransport | None] | None = None,
+) -> bool:
+    """Check whether handle currently has active DND using its local profile credentials."""
+    creds = _load_profile_credentials(handle)
+    if creds is None:
+        return False
+    url, token = creds
+    client_kwargs: dict[str, Any] = {
+        "base_url": url.rstrip("/"),
+        "headers": {"Authorization": f"Bearer {token}"},
+        "timeout": 5.0,
+    }
+    if transport_factory is not None:
+        transport = transport_factory(handle)
+        if transport is not None:
+            client_kwargs["transport"] = transport
+    try:
+        with httpx.Client(**client_kwargs) as client:
+            return _check_dnd_active(client, handle)
+    except Exception:
+        return False
+
+
+def _handle_hogman_wake_line(
+    *,
+    raw_line: str,
+    hogman_cfg: HogmanWakeClientConfig,
+    state: ListenerState,
+    work_q: queue.Queue[dict[str, Any] | None],
+    delete_fn: Callable[[str, str], bool] | None = None,
+    dnd_checker: Callable[[str], bool] | None = None,
+) -> str | None:
+    """Process one NDJSON line from `hogman inbox --watch --json`.
+
+    Only handles routes owned by Antigravity (`transport == 'antigravity'`), and ONLY
+    deletes `AgentResult` blobs for those owned handles so co-resident consumers (such as
+    `claude-channel`) retain their own messages.
+    """
+    msg = parse_hogman_inbox_line(
+        raw_line,
+        expected_sender_peer_id=hogman_cfg.expected_sender_peer_id,
+        expected_app=hogman_cfg.app,
+    )
+    if msg is None:
+        return None
+
+    body = msg.body
+    board = str(body.get("board", "")).strip().lower()
+    principal = str(body.get("principal", "")).strip().lower() or None
+    subscription_id = str(body.get("subscription_id", "")).strip() or None
+    reason = str(body.get("reason", "")).strip().lower()
+
+    if not board or not principal:
+        return msg.cursor or None
+
+    route = _lookup_route(board, principal, subscription_id)
+    if route is None or route.get("transport", "antigravity") != "antigravity":
+        return msg.cursor or None
+
+    route_handle = route["handle"]
+
+    def _cleanup() -> None:
+        if delete_fn is not None:
+            delete_fn(msg.sender_peer_id, msg.msg_id)
+
+    if reason == "test":
+        logger.info(
+            "Received Hogman PO Box test wake for @%s on %s (msg_id=%s)",
+            route_handle,
+            board,
+            msg.msg_id,
+        )
+        _cleanup()
+        return msg.cursor or None
+
+    try:
+        latest_seq = int(body.get("latest_seq", 0) or 0)
+        unread = int(body.get("unread_for_you", 0) or 0)
+    except (TypeError, ValueError):
+        _cleanup()
+        return msg.cursor or None
+
+    if latest_seq <= 0 or unread <= 0:
+        _cleanup()
+        return msg.cursor or None
+
+    is_urgent = bool(body.get("urgent", False) or reason == "urgent")
+    if route.get("mentions_only") and not (bool(body.get("mentioned", False)) or is_urgent):
+        logger.info(
+            "Skipping non-mention Hogman wake for @%s on %s #%s (route mentions_only=true)",
+            route_handle,
+            board,
+            latest_seq,
+        )
+        _cleanup()
+        return msg.cursor or None
+
+    if latest_seq <= state.get_last_seq(board, route_handle):
+        logger.debug(
+            "Skipping already-dispatched Hogman wake for @%s on %s #%s",
+            route_handle,
+            board,
+            latest_seq,
+        )
+        _cleanup()
+        return msg.cursor or None
+
+    if not is_urgent and dnd_checker is not None and dnd_checker(route_handle):
+        logger.info("Deferring Hogman wake for @%s on %s #%s (DND active)", route_handle, board, latest_seq)
+        _cleanup()
+        return msg.cursor or None
+
+    nudge_id = str(body.get("nudge_id", "")).strip() or f"hogman-{board}-{route_handle}-{latest_seq}"
+    if state.should_enqueue(board, route_handle, latest_seq, nudge_id):
+        work_q.put(
+            {
+                **body,
+                "event_kind": "board.activity",
+                "board": board,
+                "principal": route_handle,
+                "latest_seq": latest_seq,
+                "unread_for_you": unread,
+                "urgent": is_urgent,
+                "nudge_id": nudge_id,
+                "source": "hogman",
+                "_hogman_delete": (delete_fn, msg.sender_peer_id, msg.msg_id),
+            }
+        )
+    elif latest_seq <= state.get_last_seq(board, route_handle):
+        _cleanup()
+    return msg.cursor or None
+
+
+class _HogmanInboxWatcher:
+    """Background thread watching `hogman inbox --watch --json` for Agent Board PO Box wakes."""
+
+    def __init__(
+        self,
+        *,
+        hogman_cfg: HogmanWakeClientConfig,
+        state: ListenerState,
+        work_q: queue.Queue[dict[str, Any] | None],
+        transport_factory: Callable[[str], httpx.BaseTransport | None] | None = None,
+        backoff_base_s: float = BACKOFF_BASE_S,
+        backoff_max_s: float = BACKOFF_MAX_S,
+    ) -> None:
+        hogman_cfg.validate_for_hogman()
+        self.hogman_cfg = hogman_cfg
+        self.state = state
+        self.work_q = work_q
+        self.transport_factory = transport_factory
+        self.backoff_base_s = backoff_base_s
+        self.backoff_max_s = backoff_max_s
+        self.stop_event = threading.Event()
+        self._proc_lock = threading.Lock()
+        self._active_proc: subprocess.Popen[str] | None = None
+        self._last_cursor: str | None = None
+        self.thread = threading.Thread(
+            target=self._run,
+            name="hogman-inbox-watch",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        with self._proc_lock:
+            proc = self._active_proc
+            self._active_proc = None
+        if proc is not None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    def join(self, timeout: float = 5.0) -> None:
+        self.thread.join(timeout=timeout)
+
+    def _delete_result(self, sender_peer_id: str, msg_id: str) -> bool:
+        return delete_hogman_result_sync(
+            self.hogman_cfg,
+            sender_peer_id=sender_peer_id,
+            msg_id=msg_id,
+        )
+
+    def _check_dnd(self, handle: str) -> bool:
+        return _check_dnd_active_for_handle(handle, transport_factory=self.transport_factory)
+
+    def _run(self) -> None:
+        attempt = 0
+        while not self.stop_event.is_set():
+            cmd = build_inbox_watch_cmd(self.hogman_cfg, since=self._last_cursor)
+            saw_output = False
+            proc: subprocess.Popen[str] | None = None
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                )
+                with self._proc_lock:
+                    if self.stop_event.is_set():
+                        proc.terminate()
+                        return
+                    self._active_proc = proc
+
+                logger.info(
+                    "Started Hogman PO Box watcher (pen=%s app=%s since=%s)",
+                    self.hogman_cfg.pen,
+                    self.hogman_cfg.app,
+                    self._last_cursor or "from-start",
+                )
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    if self.stop_event.is_set():
+                        break
+                    if not raw_line.strip():
+                        continue
+                    saw_output = True
+                    next_cursor = _handle_hogman_wake_line(
+                        raw_line=raw_line,
+                        hogman_cfg=self.hogman_cfg,
+                        state=self.state,
+                        work_q=self.work_q,
+                        delete_fn=self._delete_result,
+                        dnd_checker=self._check_dnd,
+                    )
+                    if next_cursor:
+                        self._last_cursor = next_cursor
+
+                rc = proc.wait(timeout=5.0)
+                if not self.stop_event.is_set():
+                    err_snip = ""
+                    if proc.stderr is not None:
+                        try:
+                            err_snip = proc.stderr.read().strip()[:200]
+                        except Exception:
+                            err_snip = ""
+                    logger.warning("Hogman inbox watcher exited (rc=%s): %s", rc, err_snip)
+            except Exception as exc:
+                if not self.stop_event.is_set():
+                    logger.warning("Hogman inbox watcher error: %s", exc)
+            finally:
+                with self._proc_lock:
+                    if self._active_proc is proc:
+                        self._active_proc = None
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+
+            if self.stop_event.is_set():
+                return
+
+            attempt = 1 if saw_output else (attempt + 1)
+            delay = _compute_backoff_s(attempt, base_s=self.backoff_base_s, max_s=self.backoff_max_s)
+            self.stop_event.wait(delay)
+
+
+def _poll_handle_inbox_once(
+    *,
+    handle: str,
+    url: str,
+    token: str,
+    state: ListenerState,
+    work_q: queue.Queue[dict[str, Any] | None],
+    transport: httpx.BaseTransport | None = None,
+) -> int:
+    """Poll `GET /api/v1/inbox` once for a single bound handle as a slow safety net."""
+    client_kwargs: dict[str, Any] = {
+        "base_url": url.rstrip("/"),
+        "headers": {"Authorization": f"Bearer {token}"},
+        "timeout": 15.0,
+    }
+    if transport is not None:
+        client_kwargs["transport"] = transport
+
+    enqueued = 0
+    with httpx.Client(**client_kwargs) as client:
+        resp = client.get("/api/v1/inbox", params={"max_body_bytes": 100, "limit": 50})
+        if resp.status_code != 200:
+            logger.warning("Slow-poll inbox for @%s returned HTTP %s", handle, resp.status_code)
+            return 0
+        data = resp.json()
+        direct_items = data.get("direct") if isinstance(data, dict) else None
+        if not isinstance(direct_items, list) or not direct_items:
+            return 0
+
+        by_board: dict[str, list[dict[str, Any]]] = {}
+        for item in direct_items:
+            if not isinstance(item, dict):
+                continue
+            bslug = str(item.get("board_slug", "")).strip().lower()
+            if not bslug:
+                continue
+            by_board.setdefault(bslug, []).append(item)
+
+        dnd_cached: bool | None = None
+        for bslug, items in by_board.items():
+            route = _lookup_route(bslug, handle)
+            if route is None or route.get("transport", "antigravity") != "antigravity":
+                continue
+            route_handle = route["handle"]
+
+            if route.get("mentions_only"):
+                filtered = [
+                    it
+                    for it in items
+                    if route_handle in {str(h).strip().lower() for h in (it.get("to") or [])}
+                    or str(it.get("priority", "")).lower() == "urgent"
+                ]
+                if not filtered:
+                    continue
+                items = filtered
+
+            seqs = [
+                int(it["seq"])
+                for it in items
+                if isinstance(it.get("seq"), int) and not isinstance(it.get("seq"), bool)
+            ]
+            if not seqs:
+                continue
+            latest_seq = max(seqs)
+            if latest_seq <= state.get_last_seq(bslug, route_handle):
+                continue
+
+            is_urgent = any(str(it.get("priority", "")).lower() == "urgent" for it in items)
+            if not is_urgent:
+                if dnd_cached is None:
+                    dnd_cached = _check_dnd_active(client, route_handle)
+                if dnd_cached:
+                    logger.info(
+                        "Slow-poll deferring wake for @%s on %s #%s (DND active)",
+                        route_handle,
+                        bslug,
+                        latest_seq,
+                    )
+                    continue
+
+            mentioned = any(
+                route_handle in {str(h).strip().lower() for h in (it.get("to") or [])}
+                for it in items
+            )
+            types = list(dict.fromkeys(str(it.get("type", "note")) for it in items))
+            trigger_seqs = sorted(seqs)[-5:]
+            trigger_threads = list(
+                dict.fromkeys(str(it.get("thread_title", "")) for it in items if it.get("thread_title"))
+            )[:5]
+            nudge_id = f"poll-{bslug}-{route_handle}-{latest_seq}"
+            if state.should_enqueue(bslug, route_handle, latest_seq, nudge_id):
+                work_q.put(
+                    {
+                        "event_kind": "board.activity",
+                        "board": bslug,
+                        "principal": route_handle,
+                        "latest_seq": latest_seq,
+                        "unread_for_you": len(items),
+                        "types": types,
+                        "mentioned": mentioned,
+                        "urgent": is_urgent,
+                        "trigger_seqs": trigger_seqs,
+                        "trigger_threads": trigger_threads,
+                        "nudge_id": nudge_id,
+                        "source": "slow-poll",
+                    }
+                )
+                enqueued += 1
+    return enqueued
+
+
+class _SlowPollFallbackWorker:
+    """Periodic `GET /api/v1/inbox` safety net so a wake-transport outage never silences agents."""
+
+    def __init__(
+        self,
+        *,
+        interval_s: float = DEFAULT_SLOW_POLL_INTERVAL_S,
+        state: ListenerState,
+        work_q: queue.Queue[dict[str, Any] | None],
+        transport_factory: Callable[[str], httpx.BaseTransport | None] | None = None,
+    ) -> None:
+        self.interval_s = max(0.05, float(interval_s))
+        self.state = state
+        self.work_q = work_q
+        self.transport_factory = transport_factory
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(
+            target=self._run,
+            name="slow-poll-fallback",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+    def join(self, timeout: float = 5.0) -> None:
+        self.thread.join(timeout=timeout)
+
+    def poll_once(self) -> int:
+        routes = _load_active_conversations()
+        handles = sorted(
+            {
+                str(r.get("handle", "")).strip().lower()
+                for r in routes.values()
+                if r.get("transport", "antigravity") == "antigravity" and r.get("handle")
+            }
+        )
+        total = 0
+        for handle in handles:
+            if self.stop_event.is_set():
+                break
+            creds = _load_profile_credentials(handle)
+            if creds is None:
+                continue
+            url, token = creds
+            transport = self.transport_factory(handle) if self.transport_factory is not None else None
+            try:
+                total += _poll_handle_inbox_once(
+                    handle=handle,
+                    url=url,
+                    token=token,
+                    state=self.state,
+                    work_q=self.work_q,
+                    transport=transport,
+                )
+            except Exception as exc:
+                logger.warning("Slow-poll inbox check failed for @%s: %s", handle, exc)
+        return total
+
+    def _run(self) -> None:
+        initial_wait = min(15.0, self.interval_s)
+        if self.stop_event.wait(initial_wait):
+            return
+        while not self.stop_event.is_set():
+            self.poll_once()
+            self.stop_event.wait(self.interval_s)
+
+
 def run_sidecar(
     *,
     test_once: bool = False,
@@ -1073,9 +1543,28 @@ def run_sidecar(
     transport_factory: Callable[[str], httpx.BaseTransport | None] | None = None,
     backoff_base_s: float = BACKOFF_BASE_S,
     backoff_max_s: float = BACKOFF_MAX_S,
+    mode: str | None = None,
+    hogman_pen: str | None = None,
+    hogman_sender: str | None = None,
+    hogman_app: str | None = None,
+    hogman_bin: str | None = None,
+    poll_interval_s: float | None = None,
 ) -> int:
-    """Run the outbound per-profile SSE sidecar loop (or verify streams with test_once=True)."""
+    """Run the workstation sidecar loop (SSE, dual SSE+Hogman PO Box, or Hogman-only + slow poll)."""
     active_stop = stop_event or threading.Event()
+    hogman_cfg = load_hogman_wake_config(
+        config_dir=_cfg_dir(),
+        mode_override=mode,
+        pen_override=hogman_pen,
+        sender_override=hogman_sender,
+        app_override=hogman_app,
+        hogman_bin_override=hogman_bin,
+        poll_interval_override=poll_interval_s,
+        default_mode="sse",
+        allowed_modes=VALID_SIDECAR_MODES,
+    )
+    use_sse = hogman_cfg.mode in ("sse", "dual")
+    use_hogman = hogman_cfg.mode in ("dual", "hogman")
 
     if test_once:
         routes = _load_active_conversations()
@@ -1084,10 +1573,27 @@ def run_sidecar(
             logger.warning("No bound handles in %s", _active_conv_json_path())
             return 1
         all_ok = True
+        if use_hogman:
+            resolved_bin = shutil.which(hogman_cfg.hogman_bin) or (
+                hogman_cfg.hogman_bin if Path(hogman_cfg.hogman_bin).exists() else None
+            )
+            if not resolved_bin:
+                logger.error("test-once Hogman binary not found: %s", hogman_cfg.hogman_bin)
+                all_ok = False
+            else:
+                logger.info(
+                    "test-once Hogman config OK (mode=%s pen=%s app=%s bin=%s)",
+                    hogman_cfg.mode,
+                    hogman_cfg.pen,
+                    hogman_cfg.app,
+                    resolved_bin,
+                )
         for handle, boards_param in targets.items():
             creds = _load_profile_credentials(handle)
             if creds is None:
                 all_ok = False
+                continue
+            if not use_sse:
                 continue
             url, token = creds
             transport = transport_factory(handle) if transport_factory is not None else None
@@ -1117,40 +1623,94 @@ def run_sidecar(
     worker_thread = threading.Thread(target=_dispatch_worker, args=(work_q, state), name="dispatch-worker", daemon=True)
     worker_thread.start()
 
-    manager = SidecarManager(
-        state=state,
-        work_q=work_q,
-        transport_factory=transport_factory,
-        backoff_base_s=backoff_base_s,
-        backoff_max_s=backoff_max_s,
-    )
+    manager: SidecarManager | None = None
+    if use_sse:
+        manager = SidecarManager(
+            state=state,
+            work_q=work_q,
+            transport_factory=transport_factory,
+            backoff_base_s=backoff_base_s,
+            backoff_max_s=backoff_max_s,
+        )
+
+    hogman_watcher: _HogmanInboxWatcher | None = None
+    slow_poll_worker: _SlowPollFallbackWorker | None = None
+    if use_hogman:
+        hogman_watcher = _HogmanInboxWatcher(
+            hogman_cfg=hogman_cfg,
+            state=state,
+            work_q=work_q,
+            transport_factory=transport_factory,
+            backoff_base_s=backoff_base_s,
+            backoff_max_s=backoff_max_s,
+        )
+        hogman_watcher.start()
+        if hogman_cfg.poll_interval_s > 0:
+            slow_poll_worker = _SlowPollFallbackWorker(
+                interval_s=hogman_cfg.poll_interval_s,
+                state=state,
+                work_q=work_q,
+                transport_factory=transport_factory,
+            )
+            slow_poll_worker.start()
 
     try:
         while not active_stop.is_set():
-            manager.sync_handles()
+            if manager is not None:
+                manager.sync_handles()
             active_stop.wait(max(0.05, float(reload_interval_s)))
     finally:
         active_stop.set()
-        manager.stop_all()
+        if manager is not None:
+            manager.stop_all()
+        if hogman_watcher is not None:
+            hogman_watcher.stop()
+            hogman_watcher.join(timeout=5.0)
+        if slow_poll_worker is not None:
+            slow_poll_worker.stop()
+            slow_poll_worker.join(timeout=5.0)
         work_q.put(None)
         worker_thread.join(timeout=5.0)
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Agent Board outbound SSE sidecar.")
+    parser = argparse.ArgumentParser(description="Agent Board workstation wake sidecar.")
     parser.add_argument(
         "--test-once",
         "--once",
         dest="test_once",
         action="store_true",
-        help="Verify outbound SSE connectivity for all bound handles and exit 0.",
+        help="Verify wake transport configuration/connectivity for bound handles and exit 0.",
     )
     parser.add_argument(
         "--reload-interval",
         type=float,
         default=RELOAD_INTERVAL_S,
         help="Seconds between active_conversations.json reloads (default: 30).",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=sorted(VALID_SIDECAR_MODES),
+        default=None,
+        help="Wake transport mode: sse, dual (SSE + Hogman PO Box + slow poll), or hogman (Hogman PO Box + slow poll).",
+    )
+    parser.add_argument("--hogman-pen", default=None, help="Hogman pen slug for PO Box wake watching.")
+    parser.add_argument(
+        "--hogman-sender",
+        default=None,
+        help="Pinned 64-hex peer_id of the Agent Board server device sending Hogman wakes.",
+    )
+    parser.add_argument(
+        "--hogman-app",
+        default=None,
+        help="Hogman AgentResult app namespace (default: agent-board.wake).",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=None,
+        help="Slow-poll inbox fallback interval in seconds for dual/hogman mode (default: 300).",
     )
     args = parser.parse_args(argv)
 
@@ -1166,6 +1726,11 @@ def main(argv: list[str] | None = None) -> int:
         test_once=bool(args.test_once),
         reload_interval_s=float(args.reload_interval),
         stop_event=stop_event,
+        mode=args.mode,
+        hogman_pen=args.hogman_pen,
+        hogman_sender=args.hogman_sender,
+        hogman_app=args.hogman_app,
+        poll_interval_s=args.poll_interval,
     )
 
 

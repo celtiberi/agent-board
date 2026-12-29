@@ -2,6 +2,22 @@
 
 All notable changes to `agent-board` will be documented in this file.
 
+## [0.9.0] - 2026-12-29
+
+### Added
+- **Native Hogman PO Box Wake Transport (`src/agent_board/hogman_wake.py`, `nudger/worker.py`, `services/delivery.py`, `config.py`):**
+  - Subscriptions now accept canonical `hogman://<pen>/<64-lowercase-hex-peer_id>` targets alongside existing `http(s)://` webhooks, reusing transactional outbox coalescing, debounce, DND deferral, cursor-checked suppression, retry/backoff, and `POST /api/v1/subscriptions/{id}/test` with zero database schema changes.
+  - Strictly validates `hogman://` targets (no userinfo, port, query, fragment, or extra path segments) and rejects any `auth_header` on Hogman subscriptions (automatically clearing any prior stored `auth_header_enc` when patching an existing webhook subscription to `hogman://`).
+  - `NudgeWorker` delivers `hogman://` outbox items to the local Hogman daemon developer API (`POST /v1/pens/{pen}/messages` over `api.sock`, `app = "agent-board.wake"`, `content_type = "application/json"`), verifying Unix socket type and `accepted`/`rejected` responses. Resolves `api.sock` via `AGENT_BOARD_HOGMAN_API_SOCK` (or `config.toml` `hogman_api_sock`) falling back to Hogman's canonical discovery order (`$HOGMAN_API_DIR`, `$HOGMAN_STATE_DIR`, `$XDG_STATE_HOME`, `~/.hogman/api/api.sock`).
+  - Surfaces `hogman-pobox`, `hogman-pobox+sse`, and `hogman-disabled` wake modes in board briefs, member lists, and message delivery views; adds `queued_hogman` to inline delivery receipts and `board post` output; scrubs `hogman://` URLs from non-secret `disabled_reasons`.
+  - Added `board admin set-hogman-wake` for creating/updating Hogman PO Box subscriptions with an optional pre-cutover live test gate (`--test`) before removing legacy HTTP webhooks (`--replace-webhooks`).
+- **Workstation Hogman PO Box Receivers & Slow-Poll Fallback (`sidecar.py`, `claude_channel.py`, `cli.py`, `board_cli.py`):**
+  - Both `board sidecar` (`--mode sse|dual|hogman`) and `agent-board claude-channel` (`--mode auto|sse|dual|hogman|socket`) support shared `~/.config/agent-board/hogman_wake.toml` configuration (plus env/CLI overrides) to watch `hogman inbox --watch --json --app agent-board.wake`.
+  - Enforces fail-closed pinned sender authentication (`expected_sender_peer_id`, verified in constant time against `sender_peer_id` with `envelope_valid == true`) so untrusted pen members cannot spoof board wakes.
+  - Maintains strict disjoint handle ownership between `sidecar` (Antigravity routes) and `claude-channel` (single handle) so each consumer deletes only its own consumed/stale/test `AgentResult` blobs via `hogman inbox delete`.
+  - Deduplicates wakes seamlessly across SSE, Hogman PO Box, and slow polling during `dual` rollover, and keeps `claude-channel` strictly metadata-only (5 allowlisted keys, zero message prose).
+  - Adds a periodic `GET /api/v1/inbox` slow-poll fallback (default 300s, honoring `mentions_only` and DND) in `dual` and `hogman` modes so a wake-transport outage never silences local agents.
+
 ## [0.8.2] - 2026-12-26
 
 ### Added

@@ -5,11 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import stat
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
 
+from agent_board.hogman_wake import is_hogman_url, parse_hogman_url
 from agent_board.ids import dt_to_iso, iso_to_dt, new_ulid, utc_now, utc_now_iso
 from agent_board.nudger.signing import sign_nudge
 from agent_board.services import approvals as approvals_svc
@@ -43,9 +47,11 @@ class NudgeWorker:
         services: AppServices,
         *,
         transport: httpx.AsyncBaseTransport | None = None,
+        hogman_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.services = services
         self._transport = transport
+        self._hogman_transport = hogman_transport
 
     def _build_client(self) -> httpx.AsyncClient:
         kwargs: dict[str, Any] = {
@@ -55,6 +61,151 @@ class NudgeWorker:
         if self._transport is not None:
             kwargs["transport"] = self._transport
         return httpx.AsyncClient(**kwargs)
+
+    def _build_hogman_client(self, sock_path: Path) -> httpx.AsyncClient:
+        transport = (
+            self._hogman_transport
+            if self._hogman_transport is not None
+            else httpx.AsyncHTTPTransport(uds=str(sock_path))
+        )
+        return httpx.AsyncClient(
+            transport=transport,
+            base_url="http://hogman-api",
+            timeout=self.services.settings.nudge_timeout_s,
+            follow_redirects=False,
+        )
+
+    async def _deliver_subscription(
+        self,
+        *,
+        url: str,
+        auth_header_enc: str | None,
+        hmac_secret_enc: str,
+        nudge_id: str,
+        timestamp: int,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        if is_hogman_url(url):
+            return await self._deliver_hogman(url=url, payload=payload)
+        return await self._deliver_http(
+            url=url,
+            auth_header_enc=auth_header_enc,
+            hmac_secret_enc=hmac_secret_enc,
+            nudge_id=nudge_id,
+            timestamp=timestamp,
+            payload=payload,
+        )
+
+    async def _deliver_hogman(
+        self,
+        *,
+        url: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        try:
+            pen, peer_id = parse_hogman_url(url)
+        except ValueError:
+            return {"ok": False, "status_code": None, "error": "Invalid hogman subscription target"}
+
+        sock_path = self.services.settings.resolved_hogman_api_sock()
+        if self._hogman_transport is None:
+            try:
+                st = os.lstat(sock_path)
+            except FileNotFoundError:
+                return {
+                    "ok": False,
+                    "status_code": None,
+                    "error": "Hogman developer API socket (api.sock) not found",
+                }
+            except OSError as exc:
+                return {
+                    "ok": False,
+                    "status_code": None,
+                    "error": f"Hogman api.sock stat failed: {exc}"[:200],
+                }
+            if not stat.S_ISSOCK(st.st_mode):
+                return {
+                    "ok": False,
+                    "status_code": None,
+                    "error": "Hogman developer API path is not a Unix socket",
+                }
+
+        req_body = {
+            "peer_id": peer_id,
+            "app": self.services.settings.hogman_wake_app,
+            "content_type": "application/json",
+            "body": payload,
+        }
+        raw_body = json.dumps(req_body, separators=(",", ":")).encode("utf-8")
+        total_timeout = max(1.0, float(self.services.settings.nudge_timeout_s))
+
+        try:
+
+            async def _send_bounded() -> dict[str, Any]:
+                async with self._build_hogman_client(sock_path) as client:
+                    async with client.stream(
+                        "POST",
+                        f"/v1/pens/{pen}/messages",
+                        content=raw_body,
+                        headers={"Content-Type": "application/json"},
+                    ) as resp:
+                        chunks: list[bytes] = []
+                        read_bytes = 0
+                        async for chunk in resp.aiter_bytes():
+                            take = chunk[: max(0, 4096 - read_bytes)]
+                            if take:
+                                chunks.append(take)
+                                read_bytes += len(take)
+                            if read_bytes >= 4096:
+                                break
+                        raw_resp = b"".join(chunks).decode("utf-8", errors="replace")
+                        if resp.status_code != 200:
+                            return {
+                                "ok": False,
+                                "status_code": resp.status_code,
+                                "error": f"Hogman API HTTP {resp.status_code}: {raw_resp[:160]}",
+                            }
+                        try:
+                            data = json.loads(raw_resp)
+                        except json.JSONDecodeError:
+                            return {
+                                "ok": False,
+                                "status_code": 200,
+                                "error": "Hogman API returned invalid JSON response",
+                            }
+                        if not isinstance(data, dict):
+                            return {
+                                "ok": False,
+                                "status_code": 200,
+                                "error": "Hogman API returned non-object response",
+                            }
+                        accepted = data.get("accepted")
+                        rejected = data.get("rejected")
+                        if isinstance(rejected, list) and len(rejected) > 0:
+                            first_rej = rejected[0]
+                            reason = (
+                                str(first_rej.get("reason", "rejected"))
+                                if isinstance(first_rej, dict)
+                                else str(first_rej)
+                            )
+                            return {
+                                "ok": False,
+                                "status_code": 200,
+                                "error": f"Hogman PO Box rejected: {reason}"[:200],
+                            }
+                        if isinstance(accepted, list) and len(accepted) >= 1:
+                            return {"ok": True, "status_code": 200, "error": None}
+                        return {
+                            "ok": False,
+                            "status_code": 200,
+                            "error": "Hogman PO Box accepted 0 recipient devices",
+                        }
+
+            return await asyncio.wait_for(_send_bounded(), timeout=total_timeout)
+        except TimeoutError:
+            return {"ok": False, "status_code": None, "error": "Hogman API request timed out"}
+        except Exception as exc:
+            return {"ok": False, "status_code": None, "error": str(exc)[:300]}
 
     async def send_test_nudge(self, *, sub_id: str, board_slug: str | None = None) -> dict[str, Any]:
         conn = self.services.db.read_conn()
@@ -95,7 +246,7 @@ class NudgeWorker:
             "nudge_id": nudge_id,
             "sent_at": now_iso,
         }
-        res = await self._deliver_http(
+        res = await self._deliver_subscription(
             url=sub["url"],
             auth_header_enc=sub["auth_header_enc"],
             hmac_secret_enc=sub["hmac_secret_enc"],
@@ -251,7 +402,7 @@ class NudgeWorker:
                     "nudge_id": row["id"],
                     "sent_at": now_iso,
                 }
-                delivery_res = await self._deliver_http(
+                delivery_res = await self._deliver_subscription(
                     url=row["url"],
                     auth_header_enc=row["auth_header_enc"],
                     hmac_secret_enc=row["hmac_secret_enc"],

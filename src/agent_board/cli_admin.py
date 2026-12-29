@@ -9,6 +9,7 @@ import httpx
 import typer
 
 from agent_board.cli_runtime import bind_antigravity_conversation, install_local_agent_profile
+from agent_board.hogman_wake import format_hogman_url, is_hogman_url
 
 admin_cli = typer.Typer(help="Server owner administration commands.")
 
@@ -232,7 +233,7 @@ def admin_bind_antigravity(
         False, "--mentions-only", help="Only wake on direct @mentions, @<tag>, or @all."
     ),
 ) -> None:
-    """Bind an Antigravity conversation ID to wildcard '*' (default) or a board for outbound SSE wakes."""
+    """Bind an Antigravity conversation ID to wildcard '*' (default) or a board for local wakes."""
     res = bind_antigravity_conversation(
         handle=handle,
         board_slug=board,
@@ -240,6 +241,123 @@ def admin_bind_antigravity(
         mentions_only=mentions_only,
     )
     typer.echo(json.dumps(res, indent=2))
+
+
+@admin_cli.command("set-hogman-wake")
+def admin_set_hogman_wake(
+    handle: str = typer.Argument(..., help="Target principal handle (without @)."),
+    pen: str = typer.Option(..., "--pen", help="Hogman pen slug or 64-hex GroupId."),
+    peer_id: str = typer.Option(..., "--peer-id", help="Recipient device 64-character lowercase hex peer_id."),
+    board: list[str] = typer.Option(["*"], "--board", "-b", help="Board slug(s) or '*' (default)."),
+    mentions_only: bool = typer.Option(False, "--mentions-only", help="Only wake on direct mentions or urgent posts."),
+    skip_plain_notes: bool = typer.Option(
+        False, "--skip-notes/--all-messages", help="Skip unmentioned plain notes."
+    ),
+    debounce_s: int = typer.Option(5, "--debounce", help="Debounce window in seconds."),
+    min_interval_s: int = typer.Option(15, "--min-interval", help="Minimum interval between wakes in seconds."),
+    test: bool = typer.Option(
+        True, "--test/--no-test", help="Send a live Hogman PO Box test wake before completing cutover."
+    ),
+    replace_webhooks: bool = typer.Option(
+        False,
+        "--replace-webhooks",
+        help="Remove legacy http(s) webhook subscriptions for this handle after the Hogman wake is verified.",
+    ),
+) -> None:
+    """Create or update a `hogman://<pen>/<peer_id>` PO Box wake subscription (with gated webhook cutover)."""
+    _, _client, _check_resp = _cli_helpers()
+    clean_handle = handle.strip().lstrip("@").lower()
+    try:
+        target_url = format_hogman_url(pen, peer_id)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+    clean_boards = [s.strip() for raw in board for s in raw.split(",") if s.strip()] or ["*"]
+    filter_cfg: dict[str, Any] = {
+        "exclude_self": True,
+        "mentions_only": bool(mentions_only),
+    }
+    if skip_plain_notes:
+        filter_cfg["types"] = ["task", "question", "issue", "decision", "retest_report", "status", "summary", "system"]
+
+    with _client() as c:
+        existing_subs = _check_resp(c.get("/subscriptions", params={"all": "true"})).get("subscriptions", [])
+        handle_subs = [s for s in existing_subs if str(s.get("principal_handle", "")).lower() == clean_handle]
+        hogman_subs = [s for s in handle_subs if is_hogman_url(str(s.get("url", "")))]
+        legacy_webhook_subs = [s for s in handle_subs if not is_hogman_url(str(s.get("url", "")))]
+
+        if hogman_subs:
+            sub_id = str(hogman_subs[0]["id"])
+            patch_body: dict[str, Any] = {
+                "url": target_url,
+                "boards": clean_boards,
+                "filter": {
+                    "exclude_self": True,
+                    "mentions_only": bool(mentions_only),
+                    "types": filter_cfg.get("types"),
+                },
+                "min_interval_s": min_interval_s,
+                "debounce_s": debounce_s,
+            }
+            sub = _check_resp(c.patch(f"/subscriptions/{sub_id}", json=patch_body))
+            if not sub.get("active", True):
+                sub = _check_resp(c.post(f"/subscriptions/{sub_id}/enable"))
+            action = "updated"
+        else:
+            sub = _check_resp(
+                c.post(
+                    "/subscriptions",
+                    json={
+                        "principal_handle": clean_handle,
+                        "url": target_url,
+                        "boards": clean_boards,
+                        "filter": filter_cfg,
+                        "min_interval_s": min_interval_s,
+                        "debounce_s": debounce_s,
+                    },
+                )
+            )
+            sub_id = str(sub["id"])
+            action = "created"
+
+        test_result: dict[str, Any] | None = None
+        if test:
+            test_result = _check_resp(c.post(f"/subscriptions/{sub_id}/test"))
+            if replace_webhooks and not test_result.get("ok"):
+                typer.echo(
+                    json.dumps(
+                        {
+                            "action": action,
+                            "subscription": sub,
+                            "test": test_result,
+                            "removed_webhooks": [],
+                            "error": "Refusing to remove legacy webhooks because Hogman wake test failed.",
+                        },
+                        indent=2,
+                    ),
+                    err=True,
+                )
+                raise typer.Exit(1)
+
+        removed_webhooks: list[str] = []
+        if replace_webhooks:
+            for old_sub in legacy_webhook_subs:
+                old_id = str(old_sub["id"])
+                _check_resp(c.delete(f"/subscriptions/{old_id}"))
+                removed_webhooks.append(old_id)
+
+    typer.echo(
+        json.dumps(
+            {
+                "action": action,
+                "subscription": sub,
+                "test": test_result,
+                "removed_webhooks": removed_webhooks,
+            },
+            indent=2,
+        )
+    )
 
 
 @admin_cli.command("onboard")

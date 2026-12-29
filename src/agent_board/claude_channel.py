@@ -29,6 +29,16 @@ import httpx
 import mcp.types as mcp_types
 
 from agent_board import __version__
+from agent_board.hogman_wake import (
+    DEFAULT_SLOW_POLL_INTERVAL_S,
+    VALID_CHANNEL_MODES,
+    HogmanWakeClientConfig,
+    HogmanWakeMessage,
+    build_inbox_watch_cmd,
+    delete_hogman_result_async,
+    load_hogman_wake_config,
+    parse_hogman_inbox_line,
+)
 from agent_board.ids import is_valid_handle, is_valid_slug
 
 logger = logging.getLogger("agent_board.claude_channel")
@@ -511,10 +521,11 @@ async def _sse_ingest_loop(
     transport: httpx.AsyncBaseTransport | None = None,
     backoff_base_s: float = BACKOFF_BASE_S,
     backoff_max_s: float = BACKOFF_MAX_S,
+    last_seq_by_board: dict[str, int] | None = None,
 ) -> None:
     """Maintain an outbound SSE connection and feed strictly validated metadata events to coalescer."""
     last_event_id: str | None = None
-    last_seq_by_board: dict[str, int] = {}
+    seq_state = last_seq_by_board if last_seq_by_board is not None else {}
     seen_approval_keys: set[str] = set()
     attempt = 0
 
@@ -597,9 +608,9 @@ async def _sse_ingest_loop(
                                 if len(seen_approval_keys) > 500:
                                     seen_approval_keys.clear()
                             else:
-                                if seq <= last_seq_by_board.get(board, 0):
+                                if seq <= seq_state.get(board, 0):
                                     continue
-                                last_seq_by_board[board] = seq
+                                seq_state[board] = seq
 
                             coalescer.submit(ch_event, emit_fn)
             except asyncio.CancelledError:
@@ -610,6 +621,314 @@ async def _sse_ingest_loop(
             attempt = 1 if saw_connected else (attempt + 1)
             delay = min(backoff_max_s, backoff_base_s * (2 ** max(0, attempt - 1))) * random.uniform(0.75, 1.25)
             await asyncio.sleep(delay)
+
+
+def _parse_allowed_boards(boards: str) -> set[str] | None:
+    cleaned = [b.strip().lower() for b in boards.split(",") if b.strip()]
+    if not cleaned or "*" in cleaned:
+        return None
+    return set(cleaned)
+
+
+def _project_hogman_wake_for_handle(
+    raw_line: str,
+    *,
+    clean_handle: str,
+    hogman_cfg: HogmanWakeClientConfig,
+    allowed_boards: set[str] | None = None,
+    mentions_only: bool = False,
+) -> tuple[dict[str, Any] | None, bool, HogmanWakeMessage | None]:
+    """Parse one `hogman inbox --watch --json` line and project it strictly for `clean_handle`.
+
+    Returns `(channel_event, owned_by_handle, wake_msg)`.
+    - Untrusted sender / invalid envelope / non-matching app -> `(None, False, None)`.
+    - Message addressed to another principal -> `(None, False, msg)` (caller MUST NOT delete).
+    - Message owned by `clean_handle` -> `(event_or_None, True, msg)` (caller deletes after handling).
+    """
+    msg = parse_hogman_inbox_line(
+        raw_line,
+        expected_sender_peer_id=hogman_cfg.expected_sender_peer_id,
+        expected_app=hogman_cfg.app,
+    )
+    if msg is None:
+        return None, False, None
+
+    body = msg.body
+    principal = str(body.get("principal", "")).strip().lower()
+    if principal != clean_handle:
+        return None, False, msg
+
+    reason = str(body.get("reason", "")).strip().lower()
+    if reason == "test":
+        logger.info("Received Hogman PO Box test wake for @%s (msg_id=%s)", clean_handle, msg.msg_id)
+        return None, True, msg
+
+    board = str(body.get("board", "")).strip().lower()
+    if allowed_boards is not None and board not in allowed_boards:
+        return None, True, msg
+
+    is_urgent = bool(body.get("urgent", False) or reason == "urgent")
+    if mentions_only and not (bool(body.get("mentioned", False)) or is_urgent):
+        return None, True, msg
+
+    try:
+        ch_event = sse_payload_to_channel_event("board.activity", body)
+    except ValueError as exc:
+        logger.warning("Dropping invalid Hogman metadata event for @%s: %s", clean_handle, exc)
+        return None, True, msg
+    return ch_event, True, msg
+
+
+async def _hogman_ingest_loop(
+    *,
+    clean_handle: str,
+    hogman_cfg: HogmanWakeClientConfig,
+    coalescer: EventCoalescer,
+    emit_fn: Any,
+    last_seq_by_board: dict[str, int],
+    boards: str = "*",
+    mentions_only: bool = False,
+    backoff_base_s: float = BACKOFF_BASE_S,
+    backoff_max_s: float = BACKOFF_MAX_S,
+) -> None:
+    """Stream `hogman inbox --watch --json` and emit strictly metadata-only channel wakes."""
+    hogman_cfg.validate_for_hogman()
+    allowed_boards = _parse_allowed_boards(boards)
+    last_cursor: str | None = None
+    attempt = 0
+
+    while True:
+        cmd = build_inbox_watch_cmd(hogman_cfg, since=last_cursor)
+        saw_output = False
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            logger.info(
+                "Claude channel Hogman watcher started for @%s (pen=%s app=%s since=%s)",
+                clean_handle,
+                hogman_cfg.pen,
+                hogman_cfg.app,
+                last_cursor or "from-start",
+            )
+            assert proc.stdout is not None
+            while True:
+                raw_bytes = await proc.stdout.readline()
+                if not raw_bytes:
+                    break
+                raw_line = raw_bytes.decode("utf-8", errors="replace").strip()
+                if not raw_line:
+                    continue
+                saw_output = True
+                ch_event, owned, msg = _project_hogman_wake_for_handle(
+                    raw_line,
+                    clean_handle=clean_handle,
+                    hogman_cfg=hogman_cfg,
+                    allowed_boards=allowed_boards,
+                    mentions_only=mentions_only,
+                )
+                if msg is not None and msg.cursor:
+                    last_cursor = msg.cursor
+                if owned and msg is not None:
+                    if ch_event is not None:
+                        board = str(ch_event["board"])
+                        seq = int(ch_event["latest_seq"])
+                        if seq > last_seq_by_board.get(board, 0):
+                            last_seq_by_board[board] = seq
+                            coalescer.submit(ch_event, emit_fn)
+                    await delete_hogman_result_async(
+                        hogman_cfg,
+                        sender_peer_id=msg.sender_peer_id,
+                        msg_id=msg.msg_id,
+                    )
+
+            rc = await proc.wait()
+            stderr_snip = ""
+            if proc.stderr is not None:
+                try:
+                    stderr_snip = (await proc.stderr.read()).decode("utf-8", errors="replace").strip()[:200]
+                except Exception:
+                    stderr_snip = ""
+            logger.warning("Claude channel Hogman watcher exited for @%s (rc=%s): %s", clean_handle, rc, stderr_snip)
+        except asyncio.CancelledError:
+            if proc is not None and proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+            raise
+        except Exception as exc:
+            logger.warning("Claude channel Hogman watcher error for @%s: %s", clean_handle, exc)
+            if proc is not None and proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+
+        attempt = 1 if saw_output else (attempt + 1)
+        delay = min(backoff_max_s, backoff_base_s * (2 ** max(0, attempt - 1))) * random.uniform(0.75, 1.25)
+        await asyncio.sleep(delay)
+
+
+async def _slow_poll_inbox_once(
+    *,
+    clean_handle: str,
+    url: str,
+    token: str,
+    coalescer: EventCoalescer,
+    emit_fn: Any,
+    last_seq_by_board: dict[str, int],
+    boards: str = "*",
+    mentions_only: bool = False,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> int:
+    """Poll `GET /api/v1/inbox` once and submit strictly metadata-only wakes for missed items."""
+    allowed_boards = _parse_allowed_boards(boards)
+    client_kwargs: dict[str, Any] = {
+        "base_url": url.rstrip("/"),
+        "headers": {"Authorization": f"Bearer {token}"},
+        "timeout": 15.0,
+    }
+    if transport is not None:
+        client_kwargs["transport"] = transport
+
+    emitted = 0
+    async with httpx.AsyncClient(**client_kwargs) as client:
+        resp = await client.get("/api/v1/inbox", params={"max_body_bytes": 100, "limit": 50})
+        if resp.status_code != 200:
+            logger.warning("Claude channel slow-poll inbox for @%s returned HTTP %s", clean_handle, resp.status_code)
+            return 0
+        data = resp.json()
+        if not isinstance(data, dict):
+            return 0
+
+        counts_by_board = data.get("counts_by_board")
+        if isinstance(counts_by_board, dict):
+            for bslug, info in counts_by_board.items():
+                if not isinstance(info, dict):
+                    continue
+                read_seq = info.get("read_seq")
+                if isinstance(read_seq, int) and not isinstance(read_seq, bool) and read_seq > 0:
+                    b_clean = str(bslug).strip().lower()
+                    if read_seq > last_seq_by_board.get(b_clean, 0):
+                        last_seq_by_board[b_clean] = read_seq
+
+        direct_items = data.get("direct")
+        if not isinstance(direct_items, list) or not direct_items:
+            return 0
+
+        by_board: dict[str, list[dict[str, Any]]] = {}
+        for item in direct_items:
+            if not isinstance(item, dict):
+                continue
+            bslug = str(item.get("board_slug", "")).strip().lower()
+            if not bslug:
+                continue
+            if allowed_boards is not None and bslug not in allowed_boards:
+                continue
+            by_board.setdefault(bslug, []).append(item)
+
+        dnd_cached: bool | None = None
+        for bslug, items in by_board.items():
+            if mentions_only:
+                items = [
+                    it
+                    for it in items
+                    if clean_handle in {str(h).strip().lower() for h in (it.get("to") or [])}
+                    or str(it.get("priority", "")).lower() == "urgent"
+                ]
+                if not items:
+                    continue
+
+            seqs = [
+                int(it["seq"])
+                for it in items
+                if isinstance(it.get("seq"), int) and not isinstance(it.get("seq"), bool)
+            ]
+            if not seqs:
+                continue
+            latest_seq = max(seqs)
+            if latest_seq <= last_seq_by_board.get(bslug, 0):
+                continue
+
+            is_urgent = any(str(it.get("priority", "")).lower() == "urgent" for it in items)
+            if not is_urgent:
+                if dnd_cached is None:
+                    try:
+                        me_resp = await client.get("/api/v1/me", timeout=5.0)
+                        if me_resp.status_code == 200:
+                            me_data = me_resp.json()
+                            dnd_cached = bool((me_data.get("principal") or {}).get("dnd", {}).get("active", False))
+                        else:
+                            dnd_cached = False
+                    except Exception:
+                        dnd_cached = False
+                if dnd_cached:
+                    continue
+
+            mentioned = any(
+                clean_handle in {str(h).strip().lower() for h in (it.get("to") or [])}
+                for it in items
+            )
+            candidate = {
+                "board": bslug,
+                "latest_seq": latest_seq,
+                "unread_count": len(items),
+                "urgent": is_urgent,
+                "mentioned": mentioned,
+            }
+            try:
+                ch_event = parse_channel_event(json.dumps(candidate, separators=(",", ":")).encode("utf-8"))
+            except ValueError as exc:
+                logger.warning("Dropping invalid slow-poll event for @%s: %s", clean_handle, exc)
+                continue
+            last_seq_by_board[bslug] = latest_seq
+            coalescer.submit(ch_event, emit_fn)
+            emitted += 1
+    return emitted
+
+
+async def _slow_poll_loop(
+    *,
+    clean_handle: str,
+    url: str,
+    token: str,
+    coalescer: EventCoalescer,
+    emit_fn: Any,
+    last_seq_by_board: dict[str, int],
+    interval_s: float = DEFAULT_SLOW_POLL_INTERVAL_S,
+    boards: str = "*",
+    mentions_only: bool = False,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> None:
+    """Periodic `GET /api/v1/inbox` safety net for Hogman/dual mode."""
+    poll_s = max(0.05, float(interval_s))
+    await asyncio.sleep(min(5.0, poll_s))
+    while True:
+        try:
+            await _slow_poll_inbox_once(
+                clean_handle=clean_handle,
+                url=url,
+                token=token,
+                coalescer=coalescer,
+                emit_fn=emit_fn,
+                last_seq_by_board=last_seq_by_board,
+                boards=boards,
+                mentions_only=mentions_only,
+                transport=transport,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Claude channel slow-poll failed for @%s: %s", clean_handle, exc)
+        await asyncio.sleep(poll_s)
 
 
 async def serve_claude_channel(
@@ -625,17 +944,41 @@ async def serve_claude_channel(
     transport: httpx.AsyncBaseTransport | None = None,
     backoff_base_s: float = BACKOFF_BASE_S,
     backoff_max_s: float = BACKOFF_MAX_S,
+    hogman_pen: str | None = None,
+    hogman_sender: str | None = None,
+    hogman_app: str | None = None,
+    hogman_bin: str | None = None,
+    poll_interval_s: float | None = None,
 ) -> None:
-    """Run the stdio MCP channel server backed by direct outbound SSE (or explicit Unix socket)."""
-    if mode not in ("auto", "sse", "socket"):
-        raise ValueError(f"Invalid claude-channel mode {mode!r}; expected 'auto', 'sse', or 'socket'")
+    """Run the stdio MCP channel server backed by outbound SSE, Hogman PO Box, dual mode, or Unix socket."""
+    if mode not in VALID_CHANNEL_MODES:
+        raise ValueError(
+            f"Invalid claude-channel mode {mode!r}; expected one of {sorted(VALID_CHANNEL_MODES)}"
+        )
 
     clean_handle = handle.strip().lower()
     sock_path = channel_socket_path(clean_handle, config_dir=config_dir)
     creds = load_channel_profile(clean_handle, config_dir=config_dir, url=url, token=token)
-    if mode == "sse" and creds is None:
+
+    hogman_cfg = load_hogman_wake_config(
+        config_dir=config_dir,
+        mode_override=None if mode == "auto" else mode,
+        pen_override=hogman_pen,
+        sender_override=hogman_sender,
+        app_override=hogman_app,
+        hogman_bin_override=hogman_bin,
+        poll_interval_override=poll_interval_s,
+        default_mode="auto",
+        allowed_modes=VALID_CHANNEL_MODES,
+    )
+    effective_mode = hogman_cfg.mode
+    if effective_mode == "auto":
+        effective_mode = "sse" if creds is not None else "socket"
+
+    if effective_mode in ("sse", "dual") and creds is None:
         raise ValueError(f"No Agent Board profile credentials found for @{clean_handle}")
-    use_sse = mode == "sse" or (mode == "auto" and creds is not None)
+    if effective_mode in ("dual", "hogman"):
+        hogman_cfg.validate_for_hogman()
 
     lock_fd = _acquire_channel_lock(sock_path)
     my_uid = os.getuid()
@@ -663,36 +1006,79 @@ async def serve_claude_channel(
             notif = format_channel_notification(event, handle=clean_handle)
             await _write_json(notif.model_dump(by_alias=True, exclude_none=True))
 
-        if use_sse:
-            assert creds is not None
-            resolved_url, resolved_token = creds
-            logger.info(
-                "Claude channel for @%s connecting directly to SSE at %s/api/v1/stream",
-                clean_handle,
-                resolved_url,
-            )
-            sse_task = asyncio.create_task(
-                _sse_ingest_loop(
-                    clean_handle=clean_handle,
-                    url=resolved_url,
-                    token=resolved_token,
-                    coalescer=coalescer,
-                    emit_fn=_emit,
-                    boards=boards,
-                    mentions_only=mentions_only,
-                    transport=transport,
-                    backoff_base_s=backoff_base_s,
-                    backoff_max_s=backoff_max_s,
+        if effective_mode in ("sse", "dual", "hogman"):
+            shared_last_seq: dict[str, int] = {}
+            bg_tasks: list[asyncio.Task[None]] = []
+
+            if effective_mode in ("sse", "dual"):
+                assert creds is not None
+                resolved_url, resolved_token = creds
+                logger.info(
+                    "Claude channel for @%s connecting to SSE at %s/api/v1/stream (mode=%s)",
+                    clean_handle,
+                    resolved_url,
+                    effective_mode,
                 )
-            )
+                bg_tasks.append(
+                    asyncio.create_task(
+                        _sse_ingest_loop(
+                            clean_handle=clean_handle,
+                            url=resolved_url,
+                            token=resolved_token,
+                            coalescer=coalescer,
+                            emit_fn=_emit,
+                            boards=boards,
+                            mentions_only=mentions_only,
+                            transport=transport,
+                            backoff_base_s=backoff_base_s,
+                            backoff_max_s=backoff_max_s,
+                            last_seq_by_board=shared_last_seq,
+                        )
+                    )
+                )
+
+            if effective_mode in ("dual", "hogman"):
+                bg_tasks.append(
+                    asyncio.create_task(
+                        _hogman_ingest_loop(
+                            clean_handle=clean_handle,
+                            hogman_cfg=hogman_cfg,
+                            coalescer=coalescer,
+                            emit_fn=_emit,
+                            last_seq_by_board=shared_last_seq,
+                            boards=boards,
+                            mentions_only=mentions_only,
+                            backoff_base_s=backoff_base_s,
+                            backoff_max_s=backoff_max_s,
+                        )
+                    )
+                )
+                if creds is not None and hogman_cfg.poll_interval_s > 0:
+                    resolved_url, resolved_token = creds
+                    bg_tasks.append(
+                        asyncio.create_task(
+                            _slow_poll_loop(
+                                clean_handle=clean_handle,
+                                url=resolved_url,
+                                token=resolved_token,
+                                coalescer=coalescer,
+                                emit_fn=_emit,
+                                last_seq_by_board=shared_last_seq,
+                                interval_s=hogman_cfg.poll_interval_s,
+                                boards=boards,
+                                mentions_only=mentions_only,
+                                transport=transport,
+                            )
+                        )
+                    )
+
             try:
                 await _run_stdio_loop(clean_handle=clean_handle, write_json=_write_json)
             finally:
-                sse_task.cancel()
-                try:
-                    await sse_task
-                except asyncio.CancelledError:
-                    pass
+                for task in bg_tasks:
+                    task.cancel()
+                if bg_tasks:
+                    await asyncio.gather(*bg_tasks, return_exceptions=True)
                 coalescer.cancel_all()
             return
 
@@ -808,6 +1194,10 @@ def run_claude_channel(
     boards: str = "*",
     mentions_only: bool = False,
     mode: str = "auto",
+    hogman_pen: str | None = None,
+    hogman_sender: str | None = None,
+    hogman_app: str | None = None,
+    poll_interval_s: float | None = None,
 ) -> int:
     """Synchronous CLI entry point for `agent-board claude-channel`."""
     logging.basicConfig(
@@ -825,6 +1215,10 @@ def run_claude_channel(
                 boards=boards,
                 mentions_only=mentions_only,
                 mode=mode,
+                hogman_pen=hogman_pen,
+                hogman_sender=hogman_sender,
+                hogman_app=hogman_app,
+                poll_interval_s=poll_interval_s,
             )
         )
     except KeyboardInterrupt:

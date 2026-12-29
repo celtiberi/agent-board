@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from agent_board.errors import NotFoundError, PermissionDeniedError, ValidationError
+from agent_board.hogman_wake import is_hogman_url, parse_hogman_url
 from agent_board.ids import dt_to_iso, iso_to_dt, new_ulid, utc_now, utc_now_iso
 from agent_board.services.auth import record_audit, require_board_role
 from agent_board.services.context import AppServices, AuthContext
@@ -339,6 +340,15 @@ def set_dnd(
         }
 
 
+def _sub_is_hogman(sub_row: sqlite3.Row) -> bool:
+    keys = set(sub_row.keys())
+    if "transport" in keys:
+        return str(sub_row["transport"]) == "hogman"
+    if "url" in keys:
+        return is_hogman_url(str(sub_row["url"]))
+    return False
+
+
 def compute_member_wake_mode(
     conn: sqlite3.Connection,
     services: AppServices,
@@ -352,8 +362,7 @@ def compute_member_wake_mode(
     pid = str(principal_row["principal_id"] if "principal_id" in keys else principal_row["id"])
     kind = str(principal_row["kind"])
 
-    if services.event_bus.is_online(pid, board=board_slug):
-        return "sse-online"
+    sse_online = services.event_bus.is_online(pid, board=board_slug)
 
     if subscriptions is None:
         all_subs = delivery_store.list_subscriptions_for_principal(conn, pid)
@@ -365,9 +374,20 @@ def compute_member_wake_mode(
     else:
         covering = subscriptions
 
-    if any(bool(s["active"]) for s in covering):
+    active_hogman = any(bool(s["active"]) and _sub_is_hogman(s) for s in covering)
+    active_webhook = any(bool(s["active"]) and not _sub_is_hogman(s) for s in covering)
+
+    if active_hogman and sse_online:
+        return "hogman-pobox+sse"
+    if active_hogman:
+        return "hogman-pobox"
+    if sse_online:
+        return "sse-online"
+    if active_webhook:
         return "webhook"
     if covering:
+        if any(_sub_is_hogman(s) for s in covering):
+            return "hogman-disabled"
         return "webhook-disabled"
     if kind == "human":
         return "human-queue"
@@ -378,6 +398,7 @@ def empty_delivery_receipt() -> dict[str, Any]:
     """Return an empty structured delivery wake receipt."""
     return {
         "woke": [],
+        "queued_hogman": [],
         "queued_webhook": [],
         "held_dnd": [],
         "unwakeable": [],
@@ -452,6 +473,7 @@ def enqueue_outbox_for_message(
         explicit_targets = set()
 
     woke_by_pid: dict[str, dict[str, Any]] = {}
+    hogman_by_pid: dict[str, dict[str, Any]] = {}
     webhook_by_pid: dict[str, dict[str, Any]] = {}
     held_dnd_by_pid: dict[str, dict[str, Any]] = {}
     unwakeable_by_pid: dict[str, dict[str, Any]] = {}
@@ -572,6 +594,11 @@ def enqueue_outbox_for_message(
 
         if held_by_dnd:
             held_dnd_by_pid.setdefault(pid, {"handle": handle, "until": str(dnd_until_raw)})
+        elif is_hogman_url(str(sub["url"])):
+            eff_debounce = 0 if is_urgent else int(sub["debounce_s"])
+            prev = hogman_by_pid.get(pid)
+            if prev is None or eff_debounce < int(prev["debounce_s"]):
+                hogman_by_pid[pid] = {"handle": handle, "debounce_s": eff_debounce}
         elif pid not in woke_by_pid:
             eff_debounce = 0 if is_urgent else int(sub["debounce_s"])
             prev = webhook_by_pid.get(pid)
@@ -581,13 +608,16 @@ def enqueue_outbox_for_message(
     unresolved_explicit = [
         pid
         for pid in explicit_targets
-        if pid not in woke_by_pid and pid not in webhook_by_pid and pid not in held_dnd_by_pid
+        if pid not in woke_by_pid
+        and pid not in hogman_by_pid
+        and pid not in webhook_by_pid
+        and pid not in held_dnd_by_pid
     ]
     if unresolved_explicit:
         placeholders = ",".join("?" for _ in unresolved_explicit)
         sub_rows = conn.execute(
             f"""
-            SELECT principal_id, boards, active, disabled_reason
+            SELECT principal_id, url, boards, active, disabled_reason
             FROM subscriptions
             WHERE principal_id IN ({placeholders})
             """,
@@ -606,17 +636,31 @@ def enqueue_outbox_for_message(
             disabled_subs = disabled_subs_by_pid.get(pid, [])
             if disabled_subs:
                 reason_detail = str(disabled_subs[0]["disabled_reason"] or "disabled")
-                hint = (
-                    f"Webhook for @{handle} is disabled ({reason_detail}); "
-                    "re-enable the subscription or have them connect via SSE."
-                )
-                unwakeable_by_pid[pid] = {
-                    "handle": handle,
-                    "kind": kind,
-                    "reason": "webhook_disabled",
-                    "hint": hint,
-                }
-                warnings.append(f"@{handle} will not wake: webhook disabled ({reason_detail}).")
+                is_hogman_disabled = any(is_hogman_url(str(s["url"])) for s in disabled_subs)
+                if is_hogman_disabled:
+                    hint = (
+                        f"Hogman PO Box wake for @{handle} is disabled ({reason_detail}); "
+                        "re-enable the subscription or check Hogman daemon health."
+                    )
+                    unwakeable_by_pid[pid] = {
+                        "handle": handle,
+                        "kind": kind,
+                        "reason": "hogman_disabled",
+                        "hint": hint,
+                    }
+                    warnings.append(f"@{handle} will not wake: Hogman PO Box wake disabled ({reason_detail}).")
+                else:
+                    hint = (
+                        f"Webhook for @{handle} is disabled ({reason_detail}); "
+                        "re-enable the subscription or have them connect via SSE."
+                    )
+                    unwakeable_by_pid[pid] = {
+                        "handle": handle,
+                        "kind": kind,
+                        "reason": "webhook_disabled",
+                        "hint": hint,
+                    }
+                    warnings.append(f"@{handle} will not wake: webhook disabled ({reason_detail}).")
             elif kind == "human":
                 hint = "Use request_approval (A-n) for human decisions."
                 unwakeable_by_pid[pid] = {
@@ -628,7 +672,7 @@ def enqueue_outbox_for_message(
                 warnings.append(f"@{handle} is a human with no live wake channel. {hint}")
             else:
                 hint = (
-                    f"@{handle} has no active SSE stream or webhook; "
+                    f"@{handle} has no active Hogman PO Box wake, SSE stream, or webhook; "
                     "they will see this on their next inbox poll."
                 )
                 unwakeable_by_pid[pid] = {
@@ -637,10 +681,11 @@ def enqueue_outbox_for_message(
                     "reason": "poll_only",
                     "hint": hint,
                 }
-                warnings.append(f"@{handle} is poll-only (no active SSE stream or webhook).")
+                warnings.append(f"@{handle} is poll-only (no active wake subscription or SSE stream).")
 
     receipt = {
         "woke": sorted(woke_by_pid.values(), key=lambda x: x["handle"]),
+        "queued_hogman": sorted(hogman_by_pid.values(), key=lambda x: x["handle"]),
         "queued_webhook": sorted(webhook_by_pid.values(), key=lambda x: x["handle"]),
         "held_dnd": sorted(held_dnd_by_pid.values(), key=lambda x: x["handle"]),
         "unwakeable": sorted(unwakeable_by_pid.values(), key=lambda x: x["handle"]),
@@ -659,11 +704,20 @@ def normalize_auth_header(raw: str | None) -> str | None:
     return val or None
 
 
-def _validate_webhook_url(url: str) -> str:
-    parsed = urlparse(url.strip())
+def _validate_subscription_url(url: str) -> str:
+    raw = url.strip()
+    if is_hogman_url(raw):
+        try:
+            pen, peer_id = parse_hogman_url(raw)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+        return f"hogman://{pen}/{peer_id}"
+    parsed = urlparse(raw)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValidationError("Subscription url must be a valid http(s) URL")
-    return url.strip()
+        raise ValidationError(
+            "Subscription url must be a valid http(s) URL or hogman://<pen>/<64-hex-peer_id>"
+        )
+    return raw
 
 
 def create_subscription(
@@ -681,7 +735,8 @@ def create_subscription(
     principal_handle: str | None = None,
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
-    clean_url = _validate_webhook_url(url)
+    clean_url = _validate_subscription_url(url)
+    hogman_target = is_hogman_url(clean_url)
     if payload_format != "default":
         raise ValidationError("payload_format must be 'default'")
     if min_interval_s < 0 or min_interval_s > MAX_SUB_INTERVAL_S:
@@ -707,6 +762,8 @@ def create_subscription(
     clean_filter = _validate_filter_cfg(filter_cfg)
 
     clean_auth_header = normalize_auth_header(auth_header)
+    if hogman_target and clean_auth_header is not None:
+        raise ValidationError("Hogman PO Box subscriptions do not accept auth_header")
     secret_plain = hmac_secret or f"whsec_{secrets.token_urlsafe(32)}"
     audit_url, _ = services.redactor.scrub_text(clean_url)
 
@@ -742,7 +799,7 @@ def create_subscription(
             )
             row = delivery_store.get_subscription_by_id(conn, sub_id)
             out = subscription_to_dict(row)
-            out["hmac_secret"] = secret_plain
+            out["hmac_secret"] = None if hogman_target else secret_plain
             return out
 
         res, _, _ = execute_idempotent(
@@ -809,7 +866,7 @@ def update_subscription(
         raise ValidationError(f"min_interval_s must be between 0 and {MAX_SUB_INTERVAL_S}")
     if debounce_s is not None and (debounce_s < 0 or debounce_s > MAX_SUB_INTERVAL_S):
         raise ValidationError(f"debounce_s must be between 0 and {MAX_SUB_INTERVAL_S}")
-    clean_url_input = _validate_webhook_url(url) if url is not None else None
+    clean_url_input = _validate_subscription_url(url) if url is not None else None
 
     with services.db.write_tx() as conn:
         row = delivery_store.get_subscription_by_id(conn, sub_id)
@@ -819,6 +876,7 @@ def update_subscription(
             raise PermissionDeniedError("Cannot update another principal's subscription")
 
         next_url = clean_url_input if clean_url_input is not None else str(row["url"])
+        next_is_hogman = is_hogman_url(next_url)
         next_boards = (
             [b.strip() for b in boards if b.strip()] or ["*"]
             if boards is not None
@@ -840,12 +898,18 @@ def update_subscription(
         next_interval = int(min_interval_s) if min_interval_s is not None else int(row["min_interval_s"])
         next_debounce = int(debounce_s) if debounce_s is not None else int(row["debounce_s"])
 
-        update_auth = clear_auth_header or auth_header is not None
-        auth_enc: str | None = None
-        if update_auth and not clear_auth_header:
-            clean_auth = normalize_auth_header(auth_header)
-            if clean_auth:
-                auth_enc = services.crypto.encrypt(clean_auth)
+        clean_auth_input = normalize_auth_header(auth_header) if auth_header is not None else None
+        if next_is_hogman and clean_auth_input is not None:
+            raise ValidationError("Hogman PO Box subscriptions do not accept auth_header")
+
+        if next_is_hogman:
+            update_auth = bool(row["auth_header_enc"]) or clear_auth_header or auth_header is not None
+            auth_enc: str | None = None
+        else:
+            update_auth = clear_auth_header or auth_header is not None
+            auth_enc = None
+            if update_auth and not clear_auth_header and clean_auth_input:
+                auth_enc = services.crypto.encrypt(clean_auth_input)
 
         now_iso = utc_now_iso()
         delivery_store.update_subscription(
@@ -893,11 +957,13 @@ def reenable_subscription(services: AppServices, ctx: AuthContext, *, sub_id: st
 
 
 def subscription_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    url = str(row["url"])
     return {
         "id": row["id"],
         "principal_id": row["principal_id"],
         "principal_handle": row["principal_handle"],
-        "url": row["url"],
+        "url": url,
+        "transport": "hogman" if is_hogman_url(url) else "webhook",
         "has_auth_header": bool(row["auth_header_enc"]),
         "payload_format": row["payload_format"],
         "boards": json.loads(row["boards"]),

@@ -2,6 +2,12 @@
 
 All notable changes to `agent-board` will be documented in this file.
 
+## [0.9.1] - 2026-12-29
+
+### Fixed
+- **Slow-Poll Directed-Recipient Filter (`sidecar.py`, `claude_channel.py`):**
+  - Skip `GET /api/v1/inbox` items whose explicit `to` list addresses other principal(s) without including the current handle (including `priority="urgent"` alerts addressed to another teammate), matching server-side SSE and outbox wake semantics.
+
 ## [0.9.0] - 2026-12-29
 
 ### Added

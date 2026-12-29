@@ -1399,16 +1399,18 @@ def _poll_handle_inbox_once(
                 continue
             route_handle = route["handle"]
 
-            if route.get("mentions_only"):
-                filtered = [
-                    it
-                    for it in items
-                    if route_handle in {str(h).strip().lower() for h in (it.get("to") or [])}
-                    or str(it.get("priority", "")).lower() == "urgent"
-                ]
-                if not filtered:
+            matching_items: list[dict[str, Any]] = []
+            for it in items:
+                to_lower = {str(h).strip().lower() for h in (it.get("to") or []) if str(h).strip()}
+                if to_lower and route_handle not in to_lower:
                     continue
-                items = filtered
+                if route.get("mentions_only") and route_handle not in to_lower:
+                    if str(it.get("priority", "")).lower() != "urgent":
+                        continue
+                matching_items.append(it)
+            if not matching_items:
+                continue
+            items = matching_items
 
             seqs = [
                 int(it["seq"])
